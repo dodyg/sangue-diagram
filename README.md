@@ -21,6 +21,7 @@ Sangue ports xyflow's framework-independent @xyflow/system core: the flow graph 
 | [flow.blood](flow.blood) | React Flow store and viewport helpers: `Flow` with selection, deletion, drag, connection, viewport, fit view, resize, `change_parent`, minimap geometry |
 | [svg.blood](svg.blood) | React Flow rendering: Background patterns, MarkerDefinitions, edge paths and labels, nodes, handles, connection line, minimap SVG |
 | [demo.blood](demo.blood) | A showcase flow and a CLI that writes the example files in [examples/](examples) |
+| [examples/flow_ui](examples/flow_ui) | Interactive `pkg/ui` app using `Flow`, canvas rendering, pointer input, sidebar buttons and headless UI tests |
 
 ## Quick example
 
@@ -63,7 +64,29 @@ pub fn diagram() -> str {
 
 The `Flow` type is the controller: `select_node`, `select_in_rect`, `delete_selection`, `start_node_drag`/`drag_to`/`end_node_drag`, `start_connection`/`update_connection`/`end_connection`, `set_viewport`, `fit_view`, `handle_wheel`, `resize_start`/`resize_step`/`resize_node`, `change_parent`, `apply_node_changes` and `apply_edge_changes`. Geometry, changes and rendering are also available as free functions for use without `Flow`.
 
-## Demo
+## Demos
+
+### Interactive UI demo
+
+An interactive native window built with Blood's `pkg/ui` lives in [examples/flow_ui](examples/flow_ui). It draws the flow on a `v.canvas` from the same `Flow` state and geometry the library exposes:
+
+```sh
+blood run sangue_flow_ui.main
+# or: cd examples/flow_ui && blood run sangue_flow_ui.main
+```
+
+- **Move nodes**: drag a node; selected nodes move together.
+- **Pan**: drag an empty part of the canvas (left, middle or right button).
+- **Zoom**: scroll the wheel or pinch; zoom stays within the flow's zoom range and translate extent.
+- **Connect**: drag from a handle (cyan source, pink target) to another handle to create an edge.
+- **Select**: click a node, Shift+click to add/toggle, or Shift+drag on empty canvas to box-select.
+- **Add**: double-click empty canvas, press `A`, or use the sidebar button.
+- **Delete**: press Delete/Backspace or use the sidebar button; connected edges go with the node.
+- **Fit / Reset / Zoom**: press `F` to fit the view, `R` to reset, `+`/`-` to zoom, or use the sidebar buttons.
+
+The sidebar lists nodes (with their canvas colors) and edges, shows the current selection and status, and the canvas draws a live minimap from `sangue.minimap`. Headless interaction tests in [examples/flow_ui/flow_ui_tests.blood](examples/flow_ui/flow_ui_tests.blood) drive `ui.Scene` with pointer, wheel, key and button input to cover dragging, panning, zooming, connecting, selection, adding and deleting.
+
+### CLI / SVG demo
 
 ```sh
 blood run sangue.demo.main
@@ -75,10 +98,13 @@ Open [examples/index.html](examples/index.html) in a browser to preview the gene
 ## Verify
 
 ```sh
-blood test      # 100+ unit tests across geometry, edge paths, graph, changes, connections, pan/zoom, drag, resize, minimap, Flow and SVG
+blood test      # library unit tests across geometry, edge paths, graph, changes, connections, pan/zoom, drag, resize, minimap, Flow and SVG, plus the 8 headless UI interaction tests
 blood check
 blood lint
+blood build sangue_flow_ui.main -o flow-ui.exe   # native interactive UI demo
 ```
+
+The workspace has two members: the `sangue` library at the root and `examples/flow_ui`. Dependencies for the UI demo are pinned in [package.lock](package.lock) to the Blood v0.0.25 release (the `ui`, `ui.tokens`, `gpu`, `color`, `motion`, `abi` and ui-internal packages).
 
 ## Differences from xyflow
 

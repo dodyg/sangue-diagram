@@ -304,6 +304,19 @@ pub fn Flow.select_edge(mut f: Flow, id: str, additive: bool) {
     }
 }
 
+/// Deselect all edges without touching node selection.
+pub fn Flow.clear_edge_selection(mut f: Flow) {
+    let edge_changes: Vec<sangue.changes.EdgeChange> = []
+    for i in 0..f.edges.len() {
+        if f.edges[i].selected {
+            edge_changes.push(sangue.changes.edge_select_change(f.edges[i].id.clone(), false))
+        }
+    }
+    if edge_changes.len() > 0 {
+        f.apply_edge_changes(edge_changes)
+    }
+}
+
 pub fn Flow.clear_selection(mut f: Flow) {
     let node_changes: Vec<sangue.changes.NodeChange> = []
     for i in 0..f.nodes.len() {

@@ -1,0 +1,443 @@
+namespace sangue_flow_ui
+
+/// Interaction currently in progress on the canvas.
+@derive(Copy, Eq) pub enum UiMode { Idle, DragNode, Pan, Connect, BoxSelect }
+
+/// Messages sent by canvas input and sidebar buttons.
+@derive(Copy) pub enum Msg {
+    Down { x: f32, y: f32, button: ui.Button, shift: bool, clicks: u32 }
+    Move { x: f32, y: f32 }
+    Up { x: f32, y: f32 }
+    Wheel { x: f32, y: f32, dx: f32, dy: f32, precise: bool, ctrl: bool }
+    Cancel
+    Delete
+    Fit
+    Reset
+    AddNode
+    ZoomIn
+    ZoomOut
+}
+
+pub struct State {
+    pub flow: sangue.flow.Flow
+    pub mode: UiMode
+    pub last_screen: sangue.geo.Point
+    pub select_start: sangue.geo.Point
+    pub select_current: sangue.geo.Point
+    pub select_additive: bool
+    pub next_node: u64
+    pub message: str
+}
+
+pub fn initial_flow() -> sangue.flow.Flow {
+    let f = sangue.demo.example_flow()
+    f.width = 880.0
+    f.height = 720.0
+    let _ = f.fit_view(sangue.geo.Padding.all(36.0), false, [])
+    f
+}
+
+pub fn initial_state() -> State {
+    State {
+        flow: initial_flow()
+        mode: .Idle
+        last_screen: sangue.geo.Point {}
+        select_start: sangue.geo.Point {}
+        select_current: sangue.geo.Point {}
+        select_additive: false
+        next_node: 6u64
+        message: "Ready"
+    }
+}
+
+priv fn flow_point(x: f32, y: f32, vp: sangue.geo.Viewport) -> sangue.geo.Point {
+    sangue.geo.point_to_renderer_point(
+        sangue.geo.Point { x: x.to_f64(), y: y.to_f64() },
+        vp,
+        false,
+        sangue.geo.Point { x: 1.0, y: 1.0 },
+    )
+}
+
+priv struct HandleHit {
+    node_id: str
+    handle_id: Option<str>
+    handle_type: sangue.model.HandleType
+}
+
+priv fn hit_handle(flow: sangue.flow.Flow, x: f32, y: f32) -> Option<HandleHit> {
+    let best: Option<HandleHit> = .None
+    let best_dist: f32 = 13.0
+    if !flow.nodes_connectable {
+        return .None
+    }
+    for i in 0..flow.nodes.len() {
+        let node = flow.nodes[i]
+        if node.hidden || !node.connectable {
+            continue
+        }
+        for h_i in 0..node.source_handles.len() {
+            let handle = node.source_handles[h_i]
+            let center = sangue.graph.get_handle_position(node, handle, true)
+            let screen = sangue.geo.renderer_point_to_point(center, flow.viewport)
+            let dx = screen.x.to_f32() - x
+            let dy = screen.y.to_f32() - y
+            let dist = (dx * dx + dy * dy).sqrt()
+            if dist <= best_dist {
+                best_dist = dist
+                best = .Some(HandleHit { node_id: node.id.clone(), handle_id: handle.id.clone(), handle_type: .Source })
+            }
+        }
+        for h_i in 0..node.target_handles.len() {
+            let handle = node.target_handles[h_i]
+            let center = sangue.graph.get_handle_position(node, handle, true)
+            let screen = sangue.geo.renderer_point_to_point(center, flow.viewport)
+            let dx = screen.x.to_f32() - x
+            let dy = screen.y.to_f32() - y
+            let dist = (dx * dx + dy * dy).sqrt()
+            if dist <= best_dist {
+                best_dist = dist
+                best = .Some(HandleHit { node_id: node.id.clone(), handle_id: handle.id.clone(), handle_type: .Target })
+            }
+        }
+    }
+    best
+}
+
+/// The highest-z visible node containing `point` (last one wins ties, like DOM order).
+pub fn hit_node(flow: sangue.flow.Flow, point: sangue.geo.Point) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_z: i64 = -1000000
+    for i in 0..flow.nodes.len() {
+        let node = flow.nodes[i]
+        if node.hidden {
+            continue
+        }
+        let position = sangue.graph.node_absolute_position(node, flow.node_origin)
+        let dimensions = sangue.graph.node_dimensions(node)
+        let inside = point.x >= position.x
+            && point.x <= position.x + dimensions.width
+            && point.y >= position.y
+            && point.y <= position.y + dimensions.height
+        if inside && (best.is_none() || node.z >= best_z) {
+            best_z = node.z
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+priv fn add_node_at(mut s: State, point: sangue.geo.Point) {
+    let id = "n${s.next_node}"
+    s.next_node += 1u64
+    let label = "Node ${s.flow.nodes.len() + 1u64}"
+    let node = sangue.model.Node {
+        id: id.clone()
+        label
+        position: sangue.geo.Point { x: point.x - 60.0, y: point.y - 22.0 }
+        width: 120.0
+        height: 44.0
+        source_position: .Right
+        target_position: .Left
+    }
+    s.flow.add_node(move node)
+    s.flow.select_node(id, false)
+    s.message = "Added $id"
+}
+
+priv fn on_down(mut s: State, x: f32, y: f32, button: ui.Button, shift: bool, clicks: u32) {
+    let flow_pt = flow_point(x, y, s.flow.viewport)
+    match button {
+        .Left => {
+            match hit_handle(s.flow, x, y) {
+                .Some(hit) => {
+                    if s.flow.start_connection(hit.node_id, hit.handle_id, hit.handle_type, flow_pt) {
+                        s.mode = .Connect
+                        s.message = "Drag to a handle to connect"
+                        return
+                    }
+                }
+                .None => {}
+            }
+            match hit_node(s.flow, flow_pt) {
+                .Some(idx) => {
+                    let node_id = s.flow.nodes[idx].id.clone()
+                    if shift {
+                        s.flow.toggle_node_selection(node_id.clone())
+                    } else if !s.flow.nodes[idx].selected {
+                        s.flow.clear_selection()
+                        s.flow.select_node(node_id.clone(), false)
+                    } else {
+                        s.flow.clear_edge_selection()
+                    }
+                    if s.flow.start_node_drag(node_id.clone(), flow_pt) {
+                        s.mode = .DragNode
+                        s.message = "Moving $node_id"
+                    }
+                }
+                .None => {
+                    if clicks >= 2u32 {
+                        add_node_at(mut s, flow_pt)
+                        s.mode = .Idle
+                        return
+                    }
+                    if shift {
+                        s.mode = .BoxSelect
+                        s.select_start = sangue.geo.Point { x: x.to_f64(), y: y.to_f64() }
+                        s.select_current = s.select_start
+                        s.select_additive = true
+                        s.message = "Box selecting (adds to selection)"
+                    } else {
+                        s.flow.clear_selection()
+                        s.mode = .Pan
+                        s.last_screen = sangue.geo.Point { x: x.to_f64(), y: y.to_f64() }
+                        s.message = "Panning"
+                    }
+                }
+            }
+        }
+        .Middle => {
+            s.mode = .Pan
+            s.last_screen = sangue.geo.Point { x: x.to_f64(), y: y.to_f64() }
+            s.message = "Panning"
+        }
+        .Right => {
+            s.mode = .Pan
+            s.last_screen = sangue.geo.Point { x: x.to_f64(), y: y.to_f64() }
+            s.message = "Panning"
+        }
+    }
+}
+
+priv fn on_move(mut s: State, x: f32, y: f32) {
+    match s.mode {
+        .Pan => {
+            let dx = x.to_f64() - s.last_screen.x
+            let dy = y.to_f64() - s.last_screen.y
+            s.flow.pan_by(sangue.geo.Point { x: dx, y: dy })
+            s.last_screen = sangue.geo.Point { x: x.to_f64(), y: y.to_f64() }
+        }
+        .DragNode => {
+            let _ = s.flow.drag_to(flow_point(x, y, s.flow.viewport))
+        }
+        .Connect => {
+            s.flow.update_connection(flow_point(x, y, s.flow.viewport))
+        }
+        .BoxSelect => {
+            s.select_current = sangue.geo.Point { x: x.to_f64(), y: y.to_f64() }
+        }
+        .Idle => {}
+    }
+}
+
+priv fn on_up(mut s: State, x: f32, y: f32) {
+    match s.mode {
+        .DragNode => {
+            s.flow.end_node_drag()
+            s.message = "Moved selection"
+        }
+        .Connect => {
+            match s.flow.end_connection() {
+                .Some(connection) => {
+                    s.message = "Connected ${connection.source} -> ${connection.target}"
+                }
+                .None => {
+                    s.message = "Connection cancelled"
+                }
+            }
+        }
+        .BoxSelect => {
+            s.select_current = sangue.geo.Point { x: x.to_f64(), y: y.to_f64() }
+            let x0 = if s.select_start.x < s.select_current.x { s.select_start.x } else { s.select_current.x }
+            let y0 = if s.select_start.y < s.select_current.y { s.select_start.y } else { s.select_current.y }
+            let x1 = if s.select_start.x > s.select_current.x { s.select_start.x } else { s.select_current.x }
+            let y1 = if s.select_start.y > s.select_current.y { s.select_start.y } else { s.select_current.y }
+            let rect = sangue.geo.Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
+            s.flow.select_in_rect(rect, s.select_additive)
+            s.message = "Selected ${s.flow.selected_node_ids().len()} nodes"
+        }
+        .Pan => {
+            s.message = "Ready"
+        }
+        .Idle => {}
+    }
+    s.mode = .Idle
+}
+
+priv fn on_wheel(mut s: State, x: f32, y: f32, dx: f32, dy: f32, precise: bool, ctrl: bool) {
+    let scale: f64 = if precise { 1.0 } else { 4.0 }
+    let changed = s.flow.handle_wheel(
+        flow_point(x, y, s.flow.viewport),
+        dx.to_f64() * scale,
+        dy.to_f64() * scale,
+        0u8,
+        ctrl,
+        false,
+        false,
+    )
+    if changed {
+        let pct = (s.flow.viewport.zoom * 100.0).round().to_i64()
+        s.message = "Zoom ${pct}%"
+    }
+}
+
+priv fn on_cancel(mut s: State) {
+    match s.mode {
+        .DragNode => { s.flow.end_node_drag() }
+        .Connect => { s.flow.cancel_connection() }
+        .Pan => {}
+        .BoxSelect => {}
+        .Idle => {}
+    }
+    s.mode = .Idle
+    s.message = "Cancelled"
+}
+
+priv fn on_delete(mut s: State) {
+    let selected = s.flow.selected_node_ids().len() + s.flow.selected_edge_ids().len()
+    if selected > 0u64 {
+        s.flow.delete_selection()
+        s.message = "Deleted ${selected} selected items"
+    } else {
+        s.message = "Nothing selected"
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Down { x, y, button, shift, clicks } => on_down(mut s, x, y, button, shift, clicks)
+        .Move { x, y } => on_move(mut s, x, y)
+        .Up { x, y } => on_up(mut s, x, y)
+        .Wheel { x, y, dx, dy, precise, ctrl } => on_wheel(mut s, x, y, dx, dy, precise, ctrl)
+        .Cancel => on_cancel(mut s)
+        .Delete => on_delete(mut s)
+        .Fit => {
+            let _ = s.flow.fit_view(sangue.geo.Padding.all(36.0), false, [])
+            s.message = "Fit view"
+        }
+        .Reset => {
+            s.flow = initial_flow()
+            s.next_node = 6u64
+            s.mode = .Idle
+            s.message = "Reset"
+        }
+        .AddNode => {
+            let center = flow_point(440.0, 360.0, s.flow.viewport)
+            add_node_at(mut s, center)
+        }
+        .ZoomIn => {
+            s.flow.zoom_in()
+            s.message = "Zoomed in"
+        }
+        .ZoomOut => {
+            s.flow.zoom_out()
+            s.message = "Zoomed out"
+        }
+    }
+    move cmds
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let root_style = v.style(ui.Style { bg: .Some(ui.Color.srgb(10u8, 15u8, 28u8, 1.0)) })
+    let panel_style = v.style(ui.Style { bg: .Some(ui.Color.srgb(15u8, 23u8, 42u8, 1.0)) })
+    let title_style = v.style(ui.Style { color: .Some(ui.Color.srgb(248u8, 250u8, 252u8, 1.0)) })
+    let dim_style = v.style(ui.Style { color: .Some(ui.Color.srgb(148u8, 163u8, 184u8, 1.0)) })
+    let mode = s.mode
+
+    v.row("root", ui.Box { w: .Fill, h: .Fill, style: root_style }) { mut v =>
+        v.stack("canvas_host", ui.Box { w: .Fixed(880.0), h: .Fixed(720.0) }) { mut v =>
+            v.canvas("flow", ui.Size { w: 880.0, h: 720.0 }, |mut c, _| {
+                paint_flow(s, mut c, 880.0, 720.0)
+            })
+            v.on_input(|move e| {
+                match e.kind {
+                    .Down { button, clicks } => .Send(Msg.Down {
+                        x: e.x,
+                        y: e.y,
+                        button,
+                        shift: e.mods.shift,
+                        clicks,
+                    })
+                    .Move => if mode == .Idle { .Pass } else { .Send(Msg.Move { x: e.x, y: e.y }) }
+                    .Up { .. } => if mode == .Idle { .Pass } else { .Send(Msg.Up { x: e.x, y: e.y }) }
+                    .Wheel { dx, dy, precise } => .Send(Msg.Wheel {
+                        x: e.x,
+                        y: e.y,
+                        dx,
+                        dy,
+                        precise,
+                        ctrl: e.mods.cmd || e.mods.ctrl,
+                    })
+                    .Cancel => .Send(Msg.Cancel)
+                    _ => .Pass
+                }
+            })
+        }
+
+        v.scroll("sidebar", ui.Box { w: .Fixed(300.0), h: .Fill, gap: 8.0, pad: ui.Insets.all(16.0), style: panel_style }) { mut v =>
+            v.text("title", "Sangue Flow", title_style)
+            v.text("subtitle", "xyflow core ported to Blood", dim_style)
+            v.text("stats", "Nodes ${s.flow.nodes.len()}  Edges ${s.flow.edges.len()}", ui.StyleId.none())
+            let pct = (s.flow.viewport.zoom * 100.0).round().to_i64()
+            v.text("zoom", "Zoom ${pct}%", ui.StyleId.none())
+            v.text("status", s.message, dim_style)
+
+            v.row("actions", ui.Box { gap: 6.0 }) { mut v =>
+                v.button("fit", "Fit", Msg.Fit)
+                v.button("zoom_in", "Zoom +", Msg.ZoomIn)
+                v.button("zoom_out", "Zoom -", Msg.ZoomOut)
+            }
+            v.row("actions2", ui.Box { gap: 6.0 }) { mut v =>
+                v.button("add", "Add node", Msg.AddNode)
+                v.button("delete", "Delete", Msg.Delete)
+                v.button("reset", "Reset", Msg.Reset)
+            }
+
+            v.text("nodes_head", "Nodes", title_style)
+            for i in 0..s.flow.nodes.len() {
+                let node = s.flow.nodes[i]
+                let swatch = v.style(ui.Style { bg: .Some(node_color(i)), radius: 2.0 })
+                v.row_ix(i, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.rect("swatch", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: swatch })
+                    let prefix = if node.selected { "* " } else { "  " }
+                    v.text("name", "${prefix}${node.label}", ui.StyleId.none())
+                }
+            }
+
+            v.text("edges_head", "Edges", title_style)
+            for i in 0..s.flow.edges.len() {
+                let edge = s.flow.edges[i]
+                let label = if edge.label.is_empty() {
+                    "${edge.source} -> ${edge.target}"
+                } else {
+                    "${edge.label}: ${edge.source} -> ${edge.target}"
+                }
+                v.row_ix(i, ui.Box { gap: 6.0 }) { mut v =>
+                    v.text("edge_name", label, if edge.selected { title_style } else { dim_style })
+                }
+            }
+
+            v.text("help1", "Drag a node to move it.", dim_style)
+            v.text("help2", "Drag empty canvas to pan.", dim_style)
+            v.text("help3", "Wheel or pinch to zoom.", dim_style)
+            v.text("help4", "Drag a handle to connect nodes.", dim_style)
+            v.text("help5", "Shift+drag selects a box; double-click adds a node.", dim_style)
+            v.text("help6", "F fit  A add  Delete remove  R reset", dim_style)
+        }
+
+        v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods {}, Msg.Fit)
+        v.key(ui.KeyIn.Char { ch: 'a' }, ui.Mods {}, Msg.AddNode)
+        v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, Msg.Reset)
+        v.key(ui.KeyIn.Delete, ui.Mods {}, Msg.Delete)
+        v.key(ui.KeyIn.Backspace, ui.Mods {}, Msg.Delete)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Cancel)
+        v.key(ui.KeyIn.Char { ch: '+' }, ui.Mods {}, Msg.ZoomIn)
+        v.key(ui.KeyIn.Char { ch: '-' }, ui.Mods {}, Msg.ZoomOut)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        ui.run("Sangue Flow", 1180.0, 720.0, initial_state(), draw, on)
+    }
+}

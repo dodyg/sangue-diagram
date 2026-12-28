@@ -1,0 +1,4 @@
+/// The root is the sangue library package; examples/flow_ui is the interactive demo.
+Workspace {
+    members: [".", "examples/flow_ui"]
+}
