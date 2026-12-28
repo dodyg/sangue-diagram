@@ -1,0 +1,260 @@
+namespace sangue.model
+
+/// Whether a handle starts or ends a connection.
+@derive(Copy, Eq) pub enum HandleType { Source, Target }
+
+pub fn HandleType.as_str(t: HandleType) -> str {
+    match t {
+        .Source => "source"
+        .Target => "target"
+    }
+}
+
+pub fn HandleType.opposite(t: HandleType) -> HandleType {
+    match t {
+        .Source => .Target
+        .Target => .Source
+    }
+}
+
+/// A handle measured relative to its node, matching xyflow's HandleBounds.
+pub struct HandleBounds {
+    pub id: Option<str> = .None
+    pub node_id: str
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub position: sangue.geo.Position = .Bottom
+    pub handle_type: HandleType = .Source
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+}
+
+pub fn HandleBounds.new(
+    move node_id: str,
+    handle_type: HandleType,
+    position: sangue.geo.Position,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> HandleBounds {
+    HandleBounds { node_id, handle_type, position, x, y, width, height }
+}
+
+pub fn HandleBounds.with_id(move h: HandleBounds, move id: str) -> HandleBounds {
+    h.id = .Some(id)
+    h
+}
+
+/// A handle as declared on a node (user layout before measurement).
+pub struct NodeHandle {
+    pub id: Option<str> = .None
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub position: sangue.geo.Position = .Bottom
+    pub handle_type: HandleType = .Source
+    pub width: f64 = 1.0
+    pub height: f64 = 1.0
+}
+
+pub fn NodeHandle.new(
+    handle_type: HandleType,
+    position: sangue.geo.Position,
+    x: f64,
+    y: f64,
+) -> NodeHandle {
+    NodeHandle { handle_type, position, x, y }
+}
+
+pub fn NodeHandle.with_id(move h: NodeHandle, move id: str) -> NodeHandle {
+    h.id = .Some(id)
+    h
+}
+
+pub fn NodeHandle.with_size(move h: NodeHandle, width: f64, height: f64) -> NodeHandle {
+    h.width = width
+    h.height = height
+    h
+}
+
+/// How a node's movement is bounded.
+@derive(Copy) pub enum NodeExtent {
+    Unbounded
+    Parent
+    Bounds(sangue.geo.Extent)
+}
+
+/// A node in the flow. The last fields hold internals computed by `graph.update_internals`.
+pub struct Node {
+    pub id: str
+    pub label: str = ""
+    pub position: sangue.geo.Point
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub measured_width: Option<f64> = .None
+    pub measured_height: Option<f64> = .None
+    pub source_position: sangue.geo.Position = .Bottom
+    pub target_position: sangue.geo.Position = .Top
+    pub hidden: bool = false
+    pub selected: bool = false
+    pub dragging: bool = false
+    pub draggable: bool = true
+    pub selectable: bool = true
+    pub connectable: bool = true
+    pub deletable: bool = true
+    pub resizing: bool = false
+    pub parent_id: Option<str> = .None
+    pub origin: Option<sangue.geo.Point> = .None
+    pub z_index: i64 = 0
+    pub extent: NodeExtent = .Unbounded
+    pub expand_parent: bool = false
+    pub handles: Vec<NodeHandle> = []
+    // Internals, filled by graph.update_internals.
+    pub position_absolute: sangue.geo.Point = sangue.geo.Point {}
+    pub z: i64 = 0
+    pub is_parent: bool = false
+    pub source_handles: Vec<HandleBounds> = []
+    pub target_handles: Vec<HandleBounds> = []
+    pub internals_valid: bool = false
+}
+
+pub fn Node.new(move id: str, x: f64, y: f64, width: f64, height: f64) -> Node {
+    Node {
+        id
+        position: sangue.geo.Point { x, y }
+        width
+        height
+    }
+}
+
+pub fn Node.at(move id: str, position: sangue.geo.Point, width: f64, height: f64) -> Node {
+    Node { id, position, width, height }
+}
+
+/// Set the label and return the node (takes ownership).
+pub fn Node.with_label(move n: Node, move label: str) -> Node {
+    n.label = label
+    n
+}
+
+/// Select or deselect the node and return it.
+pub fn Node.with_selection(move n: Node, selected: bool) -> Node {
+    n.selected = selected
+    n
+}
+
+/// Set a parent id and return the node.
+pub fn Node.with_parent(move n: Node, move parent_id: str) -> Node {
+    n.parent_id = .Some(parent_id)
+    n
+}
+
+/// Marker type at an edge end.
+@derive(Copy, Eq) pub enum MarkerType { Arrow, ArrowClosed }
+
+pub fn MarkerType.as_str(t: MarkerType) -> str {
+    match t {
+        .Arrow => "arrow"
+        .ArrowClosed => "arrowclosed"
+    }
+}
+
+/// Marker configuration for an edge end.
+pub struct EdgeMarker {
+    pub marker_type: MarkerType = .Arrow
+    pub color: str = "#b1b1b7"
+    pub width: f64 = 12.5
+    pub height: f64 = 12.5
+    pub stroke_width: f64 = 1.0
+}
+
+pub fn EdgeMarker.new(marker_type: MarkerType) -> EdgeMarker {
+    EdgeMarker { marker_type }
+}
+
+pub fn EdgeMarker.with_color(move m: EdgeMarker, move color: str) -> EdgeMarker {
+    m.color = color
+    m
+}
+
+/// An edge between two nodes.
+pub struct Edge {
+    pub id: str
+    pub source: str
+    pub target: str
+    pub source_handle: Option<str> = .None
+    pub target_handle: Option<str> = .None
+    pub label: str = ""
+    pub edge_style: sangue.edge_path.EdgeStyle = .Bezier
+    pub path_options: sangue.edge_path.PathOptions = sangue.edge_path.PathOptions {}
+    pub animated: bool = false
+    pub hidden: bool = false
+    pub deletable: bool = true
+    pub selectable: bool = true
+    pub selected: bool = false
+    pub marker_start: Option<EdgeMarker> = .None
+    pub marker_end: Option<EdgeMarker> = .None
+    pub z_index: i64 = 0
+    pub interaction_width: f64 = 20.0
+}
+
+pub fn Edge.new(move id: str, move source: str, move target: str) -> Edge {
+    Edge { id, source, target }
+}
+
+pub fn Edge.with_label(move e: Edge, move label: str) -> Edge {
+    e.label = label
+    e
+}
+
+pub fn Edge.with_style(move e: Edge, style: sangue.edge_path.EdgeStyle) -> Edge {
+    e.edge_style = style
+    e
+}
+
+pub fn Edge.with_marker_end(move e: Edge, move marker: EdgeMarker) -> Edge {
+    e.marker_end = .Some(marker)
+    e
+}
+
+pub fn Edge.with_marker_start(move e: Edge, move marker: EdgeMarker) -> Edge {
+    e.marker_start = .Some(marker)
+    e
+}
+
+/// The minimal connection description between two handles.
+pub struct Connection {
+    pub source: str
+    pub target: str
+    pub source_handle: Option<str> = .None
+    pub target_handle: Option<str> = .None
+}
+
+pub fn Connection.new(move source: str, move target: str) -> Connection {
+    Connection { source, target }
+}
+
+pub fn Connection.with_handles(
+    move c: Connection,
+    move source_handle: Option<str>,
+    move target_handle: Option<str>,
+) -> Connection {
+    c.source_handle = source_handle
+    c.target_handle = target_handle
+    c
+}
+
+/// A connection together with the edge it belongs to.
+pub struct NodeConnection {
+    pub edge_id: str
+    pub source: str
+    pub target: str
+    pub source_handle: Option<str> = .None
+    pub target_handle: Option<str> = .None
+}
+
+/// Strict only allows source-to-target edges; loose also allows same-type handles.
+@derive(Copy, Eq) pub enum ConnectionMode { Strict, Loose }
+
+/// How z-index is assigned to selected nodes and sub-flows.
+@derive(Copy, Eq) pub enum ZIndexMode { Auto, Basic, Manual }

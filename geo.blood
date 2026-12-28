@@ -1,0 +1,359 @@
+namespace sangue.geo
+
+/// A point in flow or screen coordinates.
+@derive(Copy) pub struct Point {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+pub fn Point.new(x: f64, y: f64) -> Point { Point { x, y } }
+
+pub fn Point.add(a: Point, b: Point) -> Point { Point { x: a.x + b.x, y: a.y + b.y } }
+
+pub fn Point.sub(a: Point, b: Point) -> Point { Point { x: a.x - b.x, y: a.y - b.y } }
+
+pub fn Point.scale(p: Point, k: f64) -> Point { Point { x: p.x * k, y: p.y * k } }
+
+pub fn Point.distance_to(a: Point, b: Point) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Width and height of a node, handle or viewport.
+@derive(Copy) pub struct Dimensions {
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+}
+
+pub fn Dimensions.new(width: f64, height: f64) -> Dimensions { Dimensions { width, height } }
+
+/// A rectangle in flow coordinates.
+@derive(Copy) pub struct Rect {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+}
+
+pub fn Rect.new(x: f64, y: f64, width: f64, height: f64) -> Rect { Rect { x, y, width, height } }
+
+pub fn Rect.right(r: Rect) -> f64 { r.x + r.width }
+
+pub fn Rect.bottom(r: Rect) -> f64 { r.y + r.height }
+
+pub fn Rect.center(r: Rect) -> Point { Point { x: r.x + r.width / 2.0, y: r.y + r.height / 2.0 } }
+
+pub fn Rect.to_box(r: Rect) -> Box { Box { x: r.x, y: r.y, x2: r.x + r.width, y2: r.y + r.height } }
+
+pub fn Rect.contains_point(r: Rect, p: Point) -> bool {
+    p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y && p.y <= r.y + r.height
+}
+
+/// An axis-aligned box with its far corner instead of width and height.
+@derive(Copy) pub struct Box {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub x2: f64 = 0.0
+    pub y2: f64 = 0.0
+}
+
+pub fn Box.to_rect(b: Box) -> Rect {
+    Rect { x: b.x, y: b.y, width: b.x2 - b.x, height: b.y2 - b.y }
+}
+
+pub fn Box.width(b: Box) -> f64 { b.x2 - b.x }
+
+pub fn Box.height(b: Box) -> f64 { b.y2 - b.y }
+
+/// A viewport transform, matching xyflow's Viewport/Transform pair.
+@derive(Copy) pub struct Viewport {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub zoom: f64 = 1.0
+}
+
+pub fn Viewport.new(x: f64, y: f64, zoom: f64) -> Viewport { Viewport { x, y, zoom } }
+
+pub fn Viewport.identity() -> Viewport { Viewport { x: 0.0, y: 0.0, zoom: 1.0 } }
+
+/// A box in flow coordinates that node movement is clamped to.
+@derive(Copy) pub struct Extent {
+    pub min: Point
+    pub max: Point
+}
+
+pub fn Extent.infinite() -> Extent {
+    Extent {
+        min: Point { x: std.f64.NEG_INFINITY, y: std.f64.NEG_INFINITY }
+        max: Point { x: std.f64.INFINITY, y: std.f64.INFINITY }
+    }
+}
+
+pub fn Extent.translate(e: Extent, dx: f64, dy: f64) -> Extent {
+    Extent {
+        min: Point { x: e.min.x + dx, y: e.min.y + dy }
+        max: Point { x: e.max.x + dx, y: e.max.y + dy }
+    }
+}
+
+pub fn Extent.is_finite(e: Extent) -> bool {
+    e.min.x.is_finite() && e.min.y.is_finite() && e.max.x.is_finite() && e.max.y.is_finite()
+}
+
+/// Side of a node where a handle sits.
+@derive(Copy, Eq) pub enum Position { Left, Top, Right, Bottom }
+
+pub fn Position.opposite(p: Position) -> Position {
+    match p {
+        .Left => .Right
+        .Top => .Bottom
+        .Right => .Left
+        .Bottom => .Top
+    }
+}
+
+pub fn Position.as_str(p: Position) -> str {
+    match p {
+        .Left => "left"
+        .Top => "top"
+        .Right => "right"
+        .Bottom => "bottom"
+    }
+}
+
+pub fn Position.from_str(s: str) -> Position {
+    if s == "left" { .Left } else if s == "top" { .Top } else if s == "right" { .Right } else { .Bottom }
+}
+
+/// A padding value is either pixels or a percentage of the viewport side.
+@derive(Copy, Eq) pub enum PaddingUnit { Px, Percent }
+
+@derive(Copy) pub struct PaddingValue {
+    pub value: f64 = 0.0
+    pub unit: PaddingUnit = .Px
+}
+
+pub fn PaddingValue.px(value: f64) -> PaddingValue { PaddingValue { value, unit: .Px } }
+
+pub fn PaddingValue.percent(value: f64) -> PaddingValue { PaddingValue { value, unit: .Percent } }
+
+/// Padding around fitted bounds, per side.
+@derive(Copy) pub struct Padding {
+    pub top: PaddingValue
+    pub right: PaddingValue
+    pub bottom: PaddingValue
+    pub left: PaddingValue
+}
+
+pub fn Padding.all(value: f64) -> Padding {
+    let v = PaddingValue.px(value)
+    Padding { top: v, right: v, bottom: v, left: v }
+}
+
+pub fn Padding.xy(x: f64, y: f64) -> Padding {
+    Padding { top: PaddingValue.px(y), right: PaddingValue.px(x), bottom: PaddingValue.px(y), left: PaddingValue.px(x) }
+}
+
+pub fn Padding.percent(value: f64) -> Padding {
+    let v = PaddingValue.percent(value)
+    Padding { top: v, right: v, bottom: v, left: v }
+}
+
+pub fn Padding.px(top: f64, right: f64, bottom: f64, left: f64) -> Padding {
+    Padding { top: PaddingValue.px(top), right: PaddingValue.px(right), bottom: PaddingValue.px(bottom), left: PaddingValue.px(left) }
+}
+
+pub fn default_fit_view_padding() -> Padding { Padding.percent(5.0) }
+
+/// Padding resolved to pixels for a given viewport size.
+@derive(Copy) pub struct ResolvedPadding {
+    pub top: f64 = 0.0
+    pub right: f64 = 0.0
+    pub bottom: f64 = 0.0
+    pub left: f64 = 0.0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+pub fn clamp(value: f64, lo: f64, hi: f64) -> f64 {
+    let above_lo = if value < lo { lo } else { value }
+    if above_lo > hi { hi } else { above_lo }
+}
+
+/// Clamp a position so that a box of `dimensions` stays inside `extent`.
+pub fn clamp_position(position: Point, extent: Extent, dimensions: Dimensions) -> Point {
+    Point {
+        x: clamp(position.x, extent.min.x, extent.max.x - dimensions.width)
+        y: clamp(position.y, extent.min.y, extent.max.y - dimensions.height)
+    }
+}
+
+/// Clamp a child position so the child stays inside its parent box.
+pub fn clamp_position_to_parent(
+    child_position: Point,
+    child_dimensions: Dimensions,
+    parent_position: Point,
+    parent_dimensions: Dimensions,
+) -> Point {
+    let extent = Extent {
+        min: parent_position
+        max: Point { x: parent_position.x + parent_dimensions.width, y: parent_position.y + parent_dimensions.height }
+    }
+    clamp_position(child_position, extent, child_dimensions)
+}
+
+priv fn calc_auto_pan_velocity(value: f64, min: f64, max: f64) -> f64 {
+    if value < min {
+        clamp((value - min).abs(), 1.0, min) / min
+    } else if value > max {
+        -clamp((value - max).abs(), 1.0, min) / min
+    } else {
+        0.0
+    }
+}
+
+/// Velocity of auto-panning when a dragged node or connection pointer nears the viewport edge.
+pub fn calc_auto_pan(pos: Point, bounds: Dimensions, speed: f64, distance: f64) -> Point {
+    Point {
+        x: calc_auto_pan_velocity(pos.x, distance, bounds.width - distance) * speed
+        y: calc_auto_pan_velocity(pos.y, distance, bounds.height - distance) * speed
+    }
+}
+
+pub fn bounds_of_boxes(a: Box, b: Box) -> Box {
+    Box {
+        x: std.f64.min(a.x, b.x)
+        y: std.f64.min(a.y, b.y)
+        x2: std.f64.max(a.x2, b.x2)
+        y2: std.f64.max(a.y2, b.y2)
+    }
+}
+
+pub fn bounds_of_rects(a: Rect, b: Rect) -> Rect {
+    bounds_of_boxes(a.to_box(), b.to_box()).to_rect()
+}
+
+pub fn get_rects_overlapping_area(
+    a_x: f64, a_y: f64, a_width: f64, a_height: f64,
+    b_x: f64, b_y: f64, b_width: f64, b_height: f64,
+) -> f64 {
+    let x_overlap = std.f64.max(0.0, std.f64.min(a_x + a_width, b_x + b_width) - std.f64.max(a_x, b_x))
+    let y_overlap = std.f64.max(0.0, std.f64.min(a_y + a_height, b_y + b_height) - std.f64.max(a_y, b_y))
+    (x_overlap * y_overlap).ceil()
+}
+
+pub fn overlapping_area(a: Rect, b: Rect) -> f64 {
+    get_rects_overlapping_area(a.x, a.y, a.width, a.height, b.x, b.y, b.width, b.height)
+}
+
+pub fn is_rect_fully_overlapped(overlapping: f64, rect: Rect) -> bool {
+    let area = rect.width * rect.height
+    area > 0.0 && overlapping >= area
+}
+
+pub fn is_numeric(n: f64) -> bool { n.is_finite() }
+
+pub fn snap_position(position: Point, snap_grid: Point) -> Point {
+    let x = if snap_grid.x == 0.0 { position.x } else { snap_grid.x * (position.x / snap_grid.x).round() }
+    let y = if snap_grid.y == 0.0 { position.y } else { snap_grid.y * (position.y / snap_grid.y).round() }
+    Point { x, y }
+}
+
+pub fn point_to_renderer_point(point: Point, transform: Viewport, snap_to_grid: bool, snap_grid: Point) -> Point {
+    let position = Point {
+        x: (point.x - transform.x) / transform.zoom
+        y: (point.y - transform.y) / transform.zoom
+    }
+    if snap_to_grid { snap_position(position, snap_grid) } else { position }
+}
+
+pub fn renderer_point_to_point(point: Point, transform: Viewport) -> Point {
+    Point { x: point.x * transform.zoom + transform.x, y: point.y * transform.zoom + transform.y }
+}
+
+pub fn parse_padding_value(padding: PaddingValue, viewport: f64) -> f64 {
+    match padding.unit {
+        .Px => padding.value.floor()
+        .Percent => (viewport * padding.value * 0.01).floor()
+    }
+}
+
+pub fn parse_paddings(padding: Padding, width: f64, height: f64) -> ResolvedPadding {
+    let top = parse_padding_value(padding.top, height)
+    let bottom = parse_padding_value(padding.bottom, height)
+    let left = parse_padding_value(padding.left, width)
+    let right = parse_padding_value(padding.right, width)
+    ResolvedPadding { top, right, bottom, left, x: left + right, y: top + bottom }
+}
+
+/// The padding actually applied to bounds after a viewport transform.
+@derive(Copy) pub struct AppliedPaddings {
+    pub left: f64 = 0.0
+    pub top: f64 = 0.0
+    pub right: f64 = 0.0
+    pub bottom: f64 = 0.0
+}
+
+pub fn calculate_applied_paddings(bounds: Rect, viewport: Viewport, width: f64, height: f64) -> AppliedPaddings {
+    let top_left = renderer_point_to_point(Point { x: bounds.x, y: bounds.y }, viewport)
+    let bottom_right = renderer_point_to_point(
+        Point { x: bounds.x + bounds.width, y: bounds.y + bounds.height },
+        viewport,
+    )
+    AppliedPaddings {
+        left: top_left.x.floor()
+        top: top_left.y.floor()
+        right: (width - bottom_right.x).floor()
+        bottom: (height - bottom_right.y).floor()
+    }
+}
+
+/// Return the viewport that fits `bounds` inside a viewport of `width` x `height`.
+pub fn get_viewport_for_bounds(
+    bounds: Rect,
+    width: f64,
+    height: f64,
+    min_zoom: f64,
+    max_zoom: f64,
+    padding: Padding,
+) -> Viewport {
+    let p = parse_paddings(padding, width, height)
+
+    let x_zoom = if bounds.width > 0.0 { (width - p.x) / bounds.width } else { std.f64.INFINITY }
+    let y_zoom = if bounds.height > 0.0 { (height - p.y) / bounds.height } else { std.f64.INFINITY }
+    let zoom = std.f64.min(x_zoom, y_zoom)
+    let clamped_zoom = clamp(zoom, min_zoom, max_zoom)
+
+    let bounds_center_x = bounds.x + bounds.width / 2.0
+    let bounds_center_y = bounds.y + bounds.height / 2.0
+    let x = width / 2.0 - bounds_center_x * clamped_zoom
+    let y = height / 2.0 - bounds_center_y * clamped_zoom
+
+    let applied = calculate_applied_paddings(bounds, Viewport { x, y, zoom: clamped_zoom }, width, height)
+    let offset_left = std.f64.min(applied.left - p.left, 0.0)
+    let offset_top = std.f64.min(applied.top - p.top, 0.0)
+    let offset_right = std.f64.min(applied.right - p.right, 0.0)
+    let offset_bottom = std.f64.min(applied.bottom - p.bottom, 0.0)
+
+    Viewport {
+        x: x - offset_left + offset_right
+        y: y - offset_top + offset_bottom
+        zoom: clamped_zoom
+    }
+}
+
+/// Convert a child's relative position into an absolute position inside a parent.
+pub fn evaluate_absolute_position(
+    position: Point,
+    dimensions: Dimensions,
+    parent_position: Point,
+    parent_origin: Point,
+    node_origin: Point,
+) -> Point {
+    let origin = if parent_origin.x != 0.0 || parent_origin.y != 0.0 { parent_origin } else { node_origin }
+    Point {
+        x: position.x + parent_position.x - dimensions.width * origin.x
+        y: position.y + parent_position.y - dimensions.height * origin.y
+    }
+}

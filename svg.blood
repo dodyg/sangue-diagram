@@ -1,0 +1,404 @@
+namespace sangue.svg
+
+/// Background pattern drawn behind the flow.
+@derive(Copy, Eq) pub enum BackgroundVariant { Dots, Lines, Cross }
+
+/// Visual options for SVG rendering.
+pub struct SvgOptions {
+    pub show_background: bool = true
+    pub background_variant: BackgroundVariant = .Dots
+    pub background_gap: f64 = 20.0
+    pub background_size: f64 = 1.0
+    pub background_color: str = "#ffffff"
+    pub background_pattern_color: str = "#e2e8f0"
+    pub node_fill: str = "#ffffff"
+    pub node_stroke: str = "#94a3b8"
+    pub node_selected_stroke: str = "#2563eb"
+    pub node_text_color: str = "#0f172a"
+    pub node_radius: f64 = 5.0
+    pub node_font_size: f64 = 12.0
+    pub edge_color: str = "#b1b1b7"
+    pub edge_selected_color: str = "#2563eb"
+    pub edge_width: f64 = 1.5
+    pub edge_label_background: str = "#ffffff"
+    pub edge_label_color: str = "#0f172a"
+    pub connection_line_color: str = "#2563eb"
+    pub handle_fill: str = "#ffffff"
+    pub handle_stroke: str = "#94a3b8"
+    pub show_handles: bool = true
+    pub show_labels: bool = true
+    pub show_edge_labels: bool = true
+    pub font_family: str = "ui-sans-serif, system-ui, sans-serif"
+}
+
+pub fn SvgOptions.default() -> SvgOptions { SvgOptions {} }
+
+/// Visual options for the minimap SVG.
+pub struct MinimapSvgOptions {
+    pub background: str = "#f1f5f9"
+    pub node_fill: str = "#cbd5e1"
+    pub node_stroke: str = "#94a3b8"
+    pub mask_fill: str = "#000000"
+    pub mask_opacity: f64 = 0.45
+    pub mask_stroke: str = "#ffffff"
+    pub mask_stroke_width: f64 = 1.0
+    pub node_radius: f64 = 2.0
+}
+
+pub fn MinimapSvgOptions.default() -> MinimapSvgOptions { MinimapSvgOptions {} }
+
+/// Escape text for use in XML text and attribute values.
+pub fn escape_xml(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 38u8 { out.push_str("&amp;") }
+        else if b == 60u8 { out.push_str("&lt;") }
+        else if b == 62u8 { out.push_str("&gt;") }
+        else if b == 34u8 { out.push_str("&quot;") }
+        else if b == 39u8 { out.push_str("&#39;") }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Compact number formatting for SVG attributes and paths.
+pub fn fmt_num(x: f64) -> str {
+    if x == 0.0 { return "0" }
+    if x.is_finite() && x == x.trunc() && x.abs() < 1000000000000000.0 {
+        return "${x.to_i64()}"
+    }
+    "${x}"
+}
+
+priv fn approx_equal(a: f64, b: f64) -> bool { (a - b).abs() < 0.000001 }
+
+/// Build a marker id for an edge marker, deduplicating identical configurations.
+pub fn marker_id(marker: sangue.model.EdgeMarker) -> str {
+    let kind = match marker.marker_type {
+        .Arrow => "arrow"
+        .ArrowClosed => "arrowclosed"
+    }
+    // Keep the color out of the id; markers with equal geometry share the definition and color is per marker.
+    let safe = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(marker.color)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) {
+            safe.push_byte(b)
+        }
+    }
+    let color_part = safe.to_str() ?? "color"
+    "sangue-marker-${kind}-${color_part}-${fmt_num(marker.width)}-${fmt_num(marker.height)}-${fmt_num(marker.stroke_width)}"
+}
+
+priv struct MarkerDef {
+    id: str
+    marker: sangue.model.EdgeMarker
+}
+
+priv fn same_marker(a: sangue.model.EdgeMarker, b: sangue.model.EdgeMarker) -> bool {
+    a.marker_type == b.marker_type
+        && a.color == b.color
+        && approx_equal(a.width, b.width)
+        && approx_equal(a.height, b.height)
+        && approx_equal(a.stroke_width, b.stroke_width)
+}
+
+priv fn ensure_marker(mut markers: Vec<MarkerDef>, marker: sangue.model.EdgeMarker) -> str {
+    for i in 0..markers.len() {
+        if same_marker(markers[i].marker, marker) {
+            return markers[i].id.clone()
+        }
+    }
+    let id = marker_id(marker.clone())
+    markers.push(MarkerDef { id: id.clone(), marker: marker.clone() })
+    id
+}
+
+/// Render one marker as an SVG `<marker>` definition.
+priv fn render_marker(def: MarkerDef, default_color: str) -> str {
+    let marker = def.marker
+    let color = if marker.color.is_empty() { default_color } else { marker.color }
+    let kind = match marker.marker_type {
+        .Arrow => "arrow"
+        .ArrowClosed => "arrowclosed"
+    }
+    let body = if marker.marker_type == .Arrow {
+        "<polyline points=\"-5,-4 0,0 -5,4\" fill=\"none\" stroke=\"${color}\" stroke-width=\"${fmt_num(marker.stroke_width)}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"
+    } else {
+        "<polyline points=\"-5,-4 0,0 -5,4 -5,-4\" fill=\"${color}\" stroke=\"${color}\" stroke-width=\"${fmt_num(marker.stroke_width)}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"
+    }
+    "<marker id=\"${def.id}\" class=\"sangue-arrowhead ${kind}\" markerWidth=\"${fmt_num(marker.width)}\" markerHeight=\"${fmt_num(marker.height)}\" viewBox=\"-10 -10 20 20\" markerUnits=\"strokeWidth\" orient=\"auto-start-reverse\" refX=\"0\" refY=\"0\">${body}</marker>"
+}
+
+priv fn mod_positive(a: f64, b: f64) -> f64 {
+    if b == 0.0 { return 0.0 }
+    let r = a - (a / b).trunc() * b
+    if r < 0.0 { r + b } else { r }
+}
+
+/// Background pattern definition and rect attributes ported from React Flow's Background.
+pub fn background_pattern(
+    viewport: sangue.geo.Viewport,
+    variant: BackgroundVariant,
+    gap: f64,
+    size: f64,
+    pattern_color: str,
+) -> str {
+    let pattern_size = if variant == .Cross { 6.0 } else { size }
+    let gap_x = gap
+    let gap_y = gap
+    let scaled_gap_x = if gap_x * viewport.zoom == 0.0 { 1.0 } else { gap_x * viewport.zoom }
+    let scaled_gap_y = if gap_y * viewport.zoom == 0.0 { 1.0 } else { gap_y * viewport.zoom }
+    let scaled_size = pattern_size * viewport.zoom
+    let is_cross = variant == .Cross
+    let pattern_w = if is_cross { scaled_size } else { scaled_gap_x }
+    let pattern_h = if is_cross { scaled_size } else { scaled_gap_y }
+    let scaled_offset_x = pattern_w / 2.0
+    let scaled_offset_y = pattern_h / 2.0
+    let px = mod_positive(viewport.x, scaled_gap_x)
+    let py = mod_positive(viewport.y, scaled_gap_y)
+
+    let shape = if variant == .Dots {
+        "<circle cx=\"${fmt_num(scaled_size / 2.0)}\" cy=\"${fmt_num(scaled_size / 2.0)}\" r=\"${fmt_num(scaled_size / 2.0)}\" fill=\"${pattern_color}\" class=\"sangue-background-pattern dots\"/>"
+    } else {
+        let line_w = if is_cross { scaled_size } else { scaled_gap_x }
+        let line_h = if is_cross { scaled_size } else { scaled_gap_y }
+        "<path d=\"M${fmt_num(line_w / 2.0)} 0 V${fmt_num(line_h)} M0 ${fmt_num(line_h / 2.0)} H${fmt_num(line_w)}\" stroke=\"${pattern_color}\" stroke-width=\"1\" fill=\"none\" class=\"sangue-background-pattern lines\"/>"
+    }
+
+    "<pattern id=\"sangue-bg\" x=\"${fmt_num(px)}\" y=\"${fmt_num(py)}\" width=\"${fmt_num(scaled_gap_x)}\" height=\"${fmt_num(scaled_gap_y)}\" patternUnits=\"userSpaceOnUse\" patternTransform=\"translate(-${fmt_num(scaled_offset_x)},-${fmt_num(scaled_offset_y)})\">${shape}</pattern>"
+}
+
+priv struct EdgeRender {
+    edge_index: u64
+    path: sangue.edge_path.EdgePath
+    marker_start: Option<str>
+    marker_end: Option<str>
+    z: i64
+}
+
+priv fn edge_render_z(f: sangue.flow.Flow, edge: sangue.model.Edge) -> i64 {
+    let source_idx = sangue.graph.find_node_index(f.nodes, edge.source)
+    let target_idx = sangue.graph.find_node_index(f.nodes, edge.target)
+    match (source_idx, target_idx) {
+        (.Some(si), .Some(ti)) => {
+            sangue.graph.get_elevated_edge_z_index(
+                f.nodes[si], f.nodes[ti], edge.selected, edge.z_index, f.elevate_nodes_on_select, f.z_index_mode,
+            )
+        }
+        _ => edge.z_index
+    }
+}
+
+priv fn sorted_indices_by_z(zs: [i64]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..zs.len() {
+        order.push(i)
+    }
+    // Stable insertion sort.
+    for i in 1..order.len() {
+        let current = order[i]
+        let current_z = zs[current]
+        let j = i
+        while j > 0 && zs[order[j - 1]] > current_z {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = current
+    }
+    order
+}
+
+/// Render the whole flow as an SVG document, including background, markers, edges and nodes.
+pub fn to_svg(f: sangue.flow.Flow, options: SvgOptions) -> str {
+    let default_color = options.edge_color
+
+    // Precompute edges and marker definitions.
+    let markers: Vec<MarkerDef> = []
+    let edge_renders: Vec<EdgeRender> = []
+    let edge_zs: Vec<i64> = []
+    for i in 0..f.edges.len() {
+        let edge = f.edges[i]
+        if edge.hidden {
+            continue
+        }
+        let position = match f.edge_position(edge.clone()) {
+            .Some(p) => p
+            .None => continue
+        }
+        let path = sangue.edge_path.edge_path_for(edge.edge_style, position, edge.path_options)
+        let marker_start: Option<str> = match edge.marker_start {
+            .Some(m) => .Some(ensure_marker(mut markers, m.clone()))
+            .None => .None
+        }
+        let marker_end: Option<str> = match edge.marker_end {
+            .Some(m) => .Some(ensure_marker(mut markers, m.clone()))
+            .None => .None
+        }
+        edge_zs.push(edge_render_z(f, edge.clone()))
+        edge_renders.push(EdgeRender {
+            edge_index: i
+            path
+            marker_start
+            marker_end
+            z: 0
+        })
+    }
+    // Assign z values in the same order as edge_renders (skipped hidden/missing edges removed).
+    let rendered_edges_with_z: Vec<EdgeRender> = []
+    for r_i in 0..edge_renders.len() {
+        let item = edge_renders[r_i].clone()
+        item.z = edge_zs[r_i]
+        rendered_edges_with_z.push(item)
+    }
+    let edge_zs_final: Vec<i64> = []
+    for i in 0..rendered_edges_with_z.len() {
+        edge_zs_final.push(rendered_edges_with_z[i].z)
+    }
+    let edge_order = sorted_indices_by_z(edge_zs_final)
+
+    let node_zs: Vec<i64> = []
+    for i in 0..f.nodes.len() {
+        node_zs.push(f.nodes[i].z)
+    }
+    let node_order = sorted_indices_by_z(node_zs)
+
+    let out = ""
+    out.push("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${fmt_num(f.width)}\" height=\"${fmt_num(f.height)}\" viewBox=\"0 0 ${fmt_num(f.width)} ${fmt_num(f.height)}\" class=\"sangue-flow\">")
+
+    // Definitions: markers and background pattern.
+    out.push("<defs>")
+    for i in 0..markers.len() {
+        out.push(render_marker(markers[i].clone(), default_color))
+    }
+    if options.show_background {
+        out.push(background_pattern(
+            f.viewport,
+            options.background_variant,
+            options.background_gap,
+            options.background_size,
+            options.background_pattern_color,
+        ))
+    }
+    out.push("</defs>")
+
+    // Screen-space background.
+    if options.show_background {
+        out.push("<rect class=\"sangue-background\" x=\"0\" y=\"0\" width=\"100%\" height=\"100%\" fill=\"${options.background_color}\"/>")
+        out.push("<rect class=\"sangue-background-pattern-rect\" x=\"0\" y=\"0\" width=\"100%\" height=\"100%\" fill=\"url(#sangue-bg)\"/>")
+    }
+
+    out.push("<g class=\"sangue-viewport\" transform=\"translate(${fmt_num(f.viewport.x)} ${fmt_num(f.viewport.y)}) scale(${fmt_num(f.viewport.zoom)})\">")
+
+    // Edges, below nodes.
+    for order_i in 0..edge_order.len() {
+        let render = rendered_edges_with_z[edge_order[order_i]]
+        let edge = f.edges[render.edge_index]
+        let stroke = if edge.selected { options.edge_selected_color } else { options.edge_color }
+        let class_name = "sangue-edge"
+        if edge.selected { class_name.push(" selected") }
+        if edge.animated { class_name.push(" animated") }
+        let dash = if edge.animated { " stroke-dasharray=\"5 5\"" } else { "" }
+        let marker_start_attr = match render.marker_start {
+            .Some(id) => " marker-start=\"url(#${id})\""
+            .None => ""
+        }
+        let marker_end_attr = match render.marker_end {
+            .Some(id) => " marker-end=\"url(#${id})\""
+            .None => ""
+        }
+        if edge.interaction_width > 0.0 {
+            out.push("<path class=\"sangue-edge-interaction\" d=\"${render.path.path}\" fill=\"none\" stroke=\"#000000\" stroke-opacity=\"0\" stroke-width=\"${fmt_num(edge.interaction_width)}\" data-edge-id=\"${escape_xml(edge.id)}\"/>")
+        }
+        out.push("<path class=\"${class_name}\" d=\"${render.path.path}\" fill=\"none\" stroke=\"${stroke}\" stroke-width=\"${fmt_num(options.edge_width)}\"${dash}${marker_start_attr}${marker_end_attr} data-edge-id=\"${escape_xml(edge.id)}\"/>")
+
+        if options.show_edge_labels && !edge.label.is_empty() {
+            let label_w = edge.label.len().to_f64() * 6.5 + 8.0
+            let lx = render.path.label_x
+            let ly = render.path.label_y
+            out.push("<g class=\"sangue-edge-label\" transform=\"translate(${fmt_num(lx)} ${fmt_num(ly)})\">")
+            out.push("<rect x=\"${fmt_num(-label_w / 2.0)}\" y=\"-8\" width=\"${fmt_num(label_w)}\" height=\"16\" rx=\"2\" fill=\"${options.edge_label_background}\"/>")
+            out.push("<text x=\"0\" y=\"0\" text-anchor=\"middle\" dominant-baseline=\"central\" font-family=\"${options.font_family}\" font-size=\"11\" fill=\"${options.edge_label_color}\">${escape_xml(edge.label)}</text>")
+            out.push("</g>")
+        }
+    }
+
+    // Connection line while dragging a connection.
+    match f.connection_line() {
+        .Some(line) => {
+            out.push("<path class=\"sangue-connection-line\" d=\"${line.path}\" fill=\"none\" stroke=\"${options.connection_line_color}\" stroke-width=\"${fmt_num(options.edge_width)}\" stroke-dasharray=\"6 4\"/>")
+        }
+        .None => {}
+    }
+
+    // Nodes, in z order.
+    for order_i in 0..node_order.len() {
+        let node = f.nodes[node_order[order_i]]
+        if node.hidden {
+            continue
+        }
+        let position = sangue.graph.node_absolute_position(node, f.node_origin)
+        let dimensions = sangue.graph.node_dimensions(node)
+        let class_name = "sangue-node"
+        if node.selected { class_name.push(" selected") }
+        if node.dragging { class_name.push(" dragging") }
+        let stroke = if node.selected { options.node_selected_stroke } else { options.node_stroke }
+        let node_stroke_width: f64 = if node.selected { 2.0 } else { 1.0 }
+
+        out.push("<g class=\"${class_name}\" transform=\"translate(${fmt_num(position.x)} ${fmt_num(position.y)})\" data-node-id=\"${escape_xml(node.id)}\">")
+        out.push("<rect class=\"sangue-node-box\" x=\"0\" y=\"0\" width=\"${fmt_num(dimensions.width)}\" height=\"${fmt_num(dimensions.height)}\" rx=\"${fmt_num(options.node_radius)}\" fill=\"${options.node_fill}\" stroke=\"${stroke}\" stroke-width=\"${fmt_num(node_stroke_width)}\"/>")
+
+        if options.show_labels && !node.label.is_empty() {
+            out.push("<text class=\"sangue-node-label\" x=\"${fmt_num(dimensions.width / 2.0)}\" y=\"${fmt_num(dimensions.height / 2.0)}\" text-anchor=\"middle\" dominant-baseline=\"central\" font-family=\"${options.font_family}\" font-size=\"${fmt_num(options.node_font_size)}\" fill=\"${options.node_text_color}\">${escape_xml(node.label)}</text>")
+        }
+
+        if options.show_handles {
+            for h_i in 0..node.source_handles.len() {
+                let handle = node.source_handles[h_i]
+                let cx = handle.x + handle.width / 2.0
+                let cy = handle.y + handle.height / 2.0
+                out.push("<circle class=\"sangue-handle source\" cx=\"${fmt_num(cx)}\" cy=\"${fmt_num(cy)}\" r=\"3\" fill=\"${options.handle_fill}\" stroke=\"${options.handle_stroke}\" stroke-width=\"1\"/>")
+            }
+            for h_i in 0..node.target_handles.len() {
+                let handle = node.target_handles[h_i]
+                let cx = handle.x + handle.width / 2.0
+                let cy = handle.y + handle.height / 2.0
+                out.push("<circle class=\"sangue-handle target\" cx=\"${fmt_num(cx)}\" cy=\"${fmt_num(cy)}\" r=\"3\" fill=\"${options.handle_fill}\" stroke=\"${options.handle_stroke}\" stroke-width=\"1\"/>")
+            }
+        }
+        out.push("</g>")
+    }
+
+    out.push("</g>")
+    out.push("</svg>")
+    out
+}
+
+/// Render the minimap as a standalone SVG document.
+pub fn minimap_svg(
+    f: sangue.flow.Flow,
+    minimap_options: sangue.minimap.MinimapOptions,
+    options: MinimapSvgOptions,
+) -> str {
+    let g = f.minimap_geometry(minimap_options)
+
+    let out = ""
+    out.push("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${fmt_num(minimap_options.width)}\" height=\"${fmt_num(minimap_options.height)}\" viewBox=\"${sangue.minimap.minimap_view_box(g)}\" class=\"sangue-minimap\">")
+    out.push("<rect class=\"sangue-minimap-background\" x=\"${fmt_num(g.x)}\" y=\"${fmt_num(g.y)}\" width=\"${fmt_num(g.width)}\" height=\"${fmt_num(g.height)}\" fill=\"${options.background}\"/>")
+
+    for i in 0..f.nodes.len() {
+        if f.nodes[i].hidden {
+            continue
+        }
+        let position = sangue.graph.node_absolute_position(f.nodes[i], f.node_origin)
+        let dimensions = sangue.graph.node_dimensions(f.nodes[i])
+        out.push("<rect class=\"sangue-minimap-node\" x=\"${fmt_num(position.x)}\" y=\"${fmt_num(position.y)}\" width=\"${fmt_num(dimensions.width)}\" height=\"${fmt_num(dimensions.height)}\" rx=\"${fmt_num(options.node_radius)}\" fill=\"${options.node_fill}\" stroke=\"${options.node_stroke}\" stroke-width=\"1\"/>")
+    }
+
+    out.push("<path class=\"sangue-minimap-mask\" d=\"${sangue.minimap.minimap_mask_path(g)}\" fill=\"${options.mask_fill}\" fill-opacity=\"${fmt_num(options.mask_opacity)}\" fill-rule=\"evenodd\" stroke=\"${options.mask_stroke}\" stroke-width=\"${fmt_num(options.mask_stroke_width)}\"/>")
+    out.push("</svg>")
+    out
+}

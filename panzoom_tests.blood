@@ -1,0 +1,204 @@
+namespace sangue.panzoom
+
+priv fn infinite() -> sangue.geo.Extent { sangue.geo.Extent.infinite() }
+
+priv fn screen_extent(width: f64, height: f64) -> sangue.geo.Extent {
+    sangue.geo.Extent {
+        min: sangue.geo.Point { x: 0.0, y: 0.0 }
+        max: sangue.geo.Point { x: width, y: height }
+    }
+}
+
+priv fn approx(a: f64, b: f64) -> bool { (a - b).abs() < 0.000001 }
+
+test "wheel delta matches d3" {
+    assert wheel_zoom_delta(100.0, 0u8, false, false) == -0.2
+    assert wheel_zoom_delta(100.0, 1u8, false, false) == -5.0
+    assert wheel_zoom_delta(100.0, 2u8, false, false) == -100.0
+    assert wheel_zoom_delta(100.0, 0u8, true, true) == -2.0
+    assert wheel_zoom_delta(100.0, 0u8, true, false) == -0.2
+}
+
+test "scroll pan delta normalizes and respects mode" {
+    let free = scroll_pan_delta(10.0, 20.0, 0u8, false, .Free, false)
+    assert free.x == 10.0 && free.y == 20.0
+    let firefox = scroll_pan_delta(10.0, 20.0, 1u8, false, .Free, false)
+    assert firefox.x == 200.0 && firefox.y == 400.0
+    let shifted = scroll_pan_delta(10.0, 20.0, 0u8, true, .Free, false)
+    assert shifted.x == 20.0 && shifted.y == 0.0
+    let mac_shift = scroll_pan_delta(10.0, 20.0, 0u8, true, .Free, true)
+    assert mac_shift.x == 10.0 && mac_shift.y == 20.0
+    let vertical = scroll_pan_delta(10.0, 20.0, 0u8, false, .Vertical, false)
+    assert vertical.x == 0.0 && vertical.y == 20.0
+    let horizontal = scroll_pan_delta(10.0, 20.0, 0u8, false, .Horizontal, false)
+    assert horizontal.x == 10.0 && horizontal.y == 0.0
+}
+
+test "filter allows standard wheel and drag input" {
+    let p = FilterParams.default()
+    assert filter_allows(p, FilterEvent { kind: .Wheel })
+    assert filter_allows(p, FilterEvent { kind: .MouseDown, button: 0u8 })
+    assert filter_allows(p, FilterEvent { kind: .MouseDown, button: 1u8 })
+    assert !filter_allows(p, FilterEvent { kind: .MouseDown, button: 2u8 })
+
+    let no_interactions = FilterParams {
+        pan_on_drag: .Disabled
+        zoom_on_scroll: false
+        pan_on_scroll: false
+        zoom_on_double_click: false
+        zoom_on_pinch: false
+    }
+    assert !filter_allows(no_interactions, FilterEvent { kind: .Wheel })
+    assert !filter_allows(no_interactions, FilterEvent { kind: .MouseDown })
+
+    let selecting = FilterParams { user_selection_active: true }
+    assert !filter_allows(selecting, FilterEvent { kind: .Wheel })
+    assert !filter_allows(selecting, FilterEvent { kind: .DoubleClick })
+
+    let connecting = FilterParams { connection_in_progress: true }
+    assert !filter_allows(connecting, FilterEvent { kind: .MouseDown })
+    assert filter_allows(connecting, FilterEvent { kind: .Wheel })
+
+    assert !filter_allows(p, FilterEvent { kind: .Wheel, in_no_wheel: true })
+    assert !filter_allows(p, FilterEvent { kind: .MouseDown, in_no_pan: true })
+    assert filter_allows(p, FilterEvent { kind: .Wheel, in_no_pan: true })
+
+    let no_pinch = FilterParams { zoom_on_pinch: false }
+    assert !filter_allows(no_pinch, FilterEvent { kind: .Wheel, ctrl: true })
+    assert !filter_allows(p, FilterEvent { kind: .MouseDown, ctrl: true })
+
+    let left_only = FilterParams { pan_on_drag: .Buttons(1u8) }
+    assert filter_allows(left_only, FilterEvent { kind: .MouseDown, button: 0u8 })
+    assert !filter_allows(left_only, FilterEvent { kind: .MouseDown, button: 2u8 })
+
+    // middle mouse pan is allowed on flow elements even when their class says nopan
+    assert filter_allows(p, FilterEvent {
+        kind: .MouseDown
+        button: 1u8
+        in_no_pan: true
+        on_flow_element: true
+    })
+}
+
+test "constrain clamps the viewport into the translate extent" {
+    let extent = screen_extent(800.0, 600.0)
+    let translate = sangue.geo.Extent {
+        min: sangue.geo.Point { x: 0.0, y: 0.0 }
+        max: sangue.geo.Point { x: 1000.0, y: 1000.0 }
+    }
+    let right = constrain(sangue.geo.Viewport { x: 1000.0, y: 0.0, zoom: 1.0 }, extent, translate)
+    assert right.x == 0.0
+    let left = constrain(sangue.geo.Viewport { x: -300.0, y: 0.0, zoom: 1.0 }, extent, translate)
+    assert left.x == -200.0
+    let inside = constrain(sangue.geo.Viewport { x: -100.0, y: -100.0, zoom: 1.0 }, extent, translate)
+    assert inside.x == -100.0
+    assert inside.y == -100.0
+    // when the content is smaller than the viewport it is centered
+    let centered = constrain(sangue.geo.Viewport { x: 0.0, y: 0.0, zoom: 0.5 }, extent, translate)
+    assert centered.x == 150.0
+    assert centered.y == 50.0
+
+    // infinite translate extent never moves the viewport
+    let free = constrain(sangue.geo.Viewport { x: 123.0, y: -45.0, zoom: 1.0 }, extent, infinite())
+    assert free.x == 123.0
+    assert free.y == -45.0
+}
+
+test "scale at keeps the pointer on the same flow point" {
+    let vp = sangue.geo.Viewport { x: 10.0, y: 20.0, zoom: 1.0 }
+    let scaled = scale_at(vp, sangue.geo.Point { x: 100.0, y: 100.0 }, 2.0)
+    assert scaled.zoom == 2.0
+    assert scaled.x == -80.0
+    assert scaled.y == -60.0
+    // the flow point under the pointer before is still under it after
+    let flow_x_before = (100.0 - vp.x) / vp.zoom
+    let flow_x_after = (100.0 - scaled.x) / scaled.zoom
+    assert approx(flow_x_before, flow_x_after)
+}
+
+test "zoom on scroll and constraints" {
+    let extent = screen_extent(800.0, 600.0)
+    let vp = sangue.geo.Viewport.identity()
+    let zoomed = zoom_on_scroll(vp, sangue.geo.Point { x: 400.0, y: 300.0 }, -100.0, 0u8, false, false, 0.5, 2.0, extent, infinite())
+    assert zoomed.zoom > 1.0
+    let flow_before = (400.0 - vp.x) / vp.zoom
+    let flow_after = (400.0 - zoomed.x) / zoomed.zoom
+    assert approx(flow_before, flow_after)
+    assert approx((300.0 - zoomed.y) / zoomed.zoom, 300.0)
+
+    // huge wheel deltas clamp to max/min zoom
+    let maxed = zoom_on_scroll(vp, sangue.geo.Point { x: 400.0, y: 300.0 }, -10000.0, 0u8, false, false, 0.5, 2.0, extent, infinite())
+    assert maxed.zoom == 2.0
+    let minned = zoom_on_scroll(vp, sangue.geo.Point { x: 400.0, y: 300.0 }, 10000.0, 0u8, false, false, 0.5, 2.0, extent, infinite())
+    assert minned.zoom == 0.5
+}
+
+test "set viewport constrained clamps zoom and translation" {
+    let extent = screen_extent(800.0, 600.0)
+    let translate = sangue.geo.Extent {
+        min: sangue.geo.Point { x: 0.0, y: 0.0 }
+        max: sangue.geo.Point { x: 1000.0, y: 1000.0 }
+    }
+    let vp = set_viewport_constrained(
+        sangue.geo.Viewport { x: -300.0, y: 0.0, zoom: 10.0 },
+        0.5, 2.0, extent, translate,
+    )
+    assert vp.zoom == 2.0
+    // at zoom 2 the viewport covers 400 flow units; x = -300 shows flow 150..550, inside 0..1000
+    assert vp.x == -300.0
+}
+
+test "pan by and pan on scroll" {
+    let extent = screen_extent(800.0, 600.0)
+    let translate = sangue.geo.Extent {
+        min: sangue.geo.Point { x: 0.0, y: 0.0 }
+        max: sangue.geo.Point { x: 1000.0, y: 1000.0 }
+    }
+    let vp = pan_by(sangue.geo.Viewport.identity(), sangue.geo.Point { x: 50.0, y: -30.0 }, extent, translate)
+    assert vp.x == 0.0
+    assert vp.y == -30.0
+
+    let scrolled = pan_on_scroll(
+        sangue.geo.Viewport.identity(), 0.0, 100.0, 0u8, false, .Free, 0.5, false, extent, translate,
+    )
+    // deltaY 100 with speed 0.5 at zoom 1 gives y = -50
+    assert scrolled.y == -50.0
+    assert scrolled.x == 0.0
+}
+
+test "scale by, zoom in and zoom out" {
+    let extent = screen_extent(800.0, 600.0)
+    let vp = sangue.geo.Viewport.identity()
+    let doubled = scale_by(vp, 2.0, 0.5, 2.0, extent, infinite())
+    assert doubled.zoom == 2.0
+    assert doubled.x == -400.0
+    assert doubled.y == -300.0
+
+    let capped = scale_by(doubled, 2.0, 0.5, 2.0, extent, infinite())
+    assert capped.zoom == 2.0
+    assert capped.x == -400.0
+
+    let zoomed_in = zoom_in(vp, 0.5, 2.0, extent, infinite())
+    assert approx(zoomed_in.zoom, 1.2)
+    let zoomed_out = zoom_out(vp, 0.5, 2.0, extent, infinite())
+    assert zoomed_out.zoom < 1.0
+}
+
+test "set center and visible rect" {
+    let extent = screen_extent(800.0, 600.0)
+    let vp = set_center(
+        sangue.geo.Viewport.identity(), 100.0, 50.0, 800.0, 600.0, Option.Some(2.0), 0.5, 2.0, extent, infinite(),
+    )
+    assert vp.zoom == 2.0
+    assert vp.x == 200.0
+    assert vp.y == 200.0
+    // (100, 50) lands at the viewport center
+    assert 100.0 * vp.zoom + vp.x == 400.0
+    assert 50.0 * vp.zoom + vp.y == 300.0
+
+    let rect = visible_rect(sangue.geo.Viewport { x: 100.0, y: 50.0, zoom: 0.5 }, 800.0, 600.0)
+    assert rect.x == -200.0
+    assert rect.y == -100.0
+    assert rect.width == 1600.0
+    assert rect.height == 1200.0
+}

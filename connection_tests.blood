@@ -1,0 +1,201 @@
+namespace sangue.connection
+
+priv fn two_nodes() -> Vec<sangue.model.Node> {
+    let nodes: Vec<sangue.model.Node> = []
+    nodes.push(sangue.model.Node {
+        id: "a"
+        position: sangue.geo.Point {}
+        width: 100.0
+        height: 40.0
+    })
+    nodes.push(sangue.model.Node {
+        id: "b"
+        position: sangue.geo.Point { x: 200.0, y: 0.0 }
+        width: 100.0
+        height: 40.0
+    })
+    sangue.graph.update_internals(mut nodes, sangue.graph.InternalsOptions.default())
+    nodes
+}
+
+test "start and finish a connection between handles" {
+    let nodes = two_nodes()
+    let state = start_connection(nodes, "a", .None, .Source, sangue.geo.Point { x: 50.0, y: 43.0 }, .Strict)
+    assert state.is_in_progress()
+    match state {
+        .InProgress(c) => {
+            assert c.from_node_id == "a"
+            assert c.from_position == .Bottom
+            assert c.from.x == 50.0
+            assert c.from.y == 40.0
+            assert c.is_valid is .None
+            assert c.to_position is .Some(.Top)
+        }
+        .Idle => assert false
+    }
+
+    let updated = update_connection(state, nodes, sangue.geo.Point { x: 251.0, y: 1.0 }, 20.0, .Strict)
+    match updated {
+        .InProgress(c) => {
+            assert c.is_valid is .Some(true)
+            assert c.to.x == 250.0
+            assert c.to.y == 0.0
+            assert c.to_node_id is .Some("b")
+            assert c.to_position is .Some(.Top)
+            match c.to_handle {
+                .Some(h) => {
+                    assert h.node_id == "b"
+                    assert h.handle_type == .Target
+                }
+                .None => assert false
+            }
+        }
+        .Idle => assert false
+    }
+
+    let finished = finish_connection(updated.clone(), nodes, .Strict)
+    match finished {
+        .Some(connection) => {
+            assert connection.source == "a"
+            assert connection.target == "b"
+            assert connection.source_handle is .None
+            assert connection.target_handle is .None
+        }
+        .None => assert false
+    }
+
+    // far away from any handle: no valid handle, pointer is used as the target
+    let far = update_connection(updated.clone(), nodes, sangue.geo.Point { x: 1000.0, y: 1000.0 }, 20.0, .Strict)
+    match far {
+        .InProgress(c) => {
+            assert c.is_valid is .None
+            assert c.to.x == 1000.0
+            assert c.to_handle is .None
+            assert c.to_position is .Some(.Top)
+        }
+        .Idle => assert false
+    }
+    assert finish_connection(far, nodes, .Strict) is .None
+}
+
+test "strict mode rejects a target-to-target connection" {
+    let nodes = two_nodes()
+    let state = start_connection(nodes, "a", .None, .Target, sangue.geo.Point { x: 50.0, y: 0.0 }, .Strict)
+    assert state.is_in_progress()
+    // pointer at b's target handle center (250, 0)
+    let updated = update_connection(state, nodes, sangue.geo.Point { x: 250.0, y: 0.0 }, 20.0, .Strict)
+    match updated {
+        .InProgress(c) => {
+            assert c.is_valid is .Some(false)
+            assert c.to_handle is .None
+        }
+        .Idle => assert false
+    }
+    assert finish_connection(updated, nodes, .Strict) is .None
+}
+
+test "loose mode allows target-to-target and flips the connection" {
+    let nodes = two_nodes()
+    let state = start_connection(nodes, "a", .None, .Target, sangue.geo.Point { x: 50.0, y: 0.0 }, .Loose)
+    assert state.is_in_progress()
+    let updated = update_connection(state, nodes, sangue.geo.Point { x: 250.0, y: 0.0 }, 20.0, .Loose)
+    match updated {
+        .InProgress(c) => {
+            assert c.is_valid is .Some(true)
+            match c.connection {
+                .Some(connection) => {
+                    assert connection.source == "b"
+                    assert connection.target == "a"
+                }
+                .None => assert false
+            }
+        }
+        .Idle => assert false
+    }
+}
+
+test "connection validation rules" {
+    let nodes = two_nodes()
+    let ok = sangue.model.Connection.new("a", "b")
+    assert connection_is_allowed(ok, .Strict, nodes)
+    assert connection_is_allowed(ok.clone(), .Loose, nodes)
+
+    let missing = sangue.model.Connection.new("a", "missing")
+    assert !connection_is_allowed(missing, .Strict, nodes)
+
+    let empty = sangue.model.Connection.new("", "b")
+    assert !connection_is_allowed(empty, .Strict, nodes)
+
+    // loose mode rejects connecting the exact same handle to itself, but allows a different handle
+    let nodes2: Vec<sangue.model.Node> = []
+    nodes2.push(sangue.model.Node {
+        id: "n"
+        position: sangue.geo.Point {}
+        width: 100.0
+        height: 40.0
+        handles: [
+            sangue.model.NodeHandle.new(.Source, .Right, 100.0, 20.0).with_id("out"),
+            sangue.model.NodeHandle.new(.Source, .Right, 100.0, 30.0).with_id("out2"),
+            sangue.model.NodeHandle.new(.Target, .Left, 0.0, 20.0).with_id("in"),
+        ]
+    })
+    sangue.graph.update_internals(mut nodes2, sangue.graph.InternalsOptions.default())
+    let self_same = sangue.model.Connection.new("n", "n").with_handles(Option.Some("out"), Option.Some("out"))
+    assert !connection_is_allowed(self_same, .Loose, nodes2)
+    let self_other = sangue.model.Connection.new("n", "n").with_handles(Option.Some("out"), Option.Some("out2"))
+    assert connection_is_allowed(self_other, .Loose, nodes2)
+    let strict_same_node = sangue.model.Connection.new("n", "n").with_handles(Option.Some("out"), Option.Some("in"))
+    assert connection_is_allowed(strict_same_node, .Strict, nodes2)
+    // a source handle typed as target is rejected in strict mode
+    let wrong_types = sangue.model.Connection.new("n", "n").with_handles(Option.Some("out"), Option.Some("out2"))
+    assert !connection_is_allowed(wrong_types, .Strict, nodes2)
+}
+
+test "connection line path" {
+    let nodes = two_nodes()
+    let state = start_connection(nodes, "a", .None, .Source, sangue.geo.Point { x: 50.0, y: 40.0 }, .Strict)
+    let line = connection_line_path(state, .Straight, sangue.edge_path.PathOptions.default())
+    match line {
+        .Some(e) => {
+            assert e.path == "M 50.0,40.0L 50.0,40.0"
+            assert e.label_x == 50.0
+        }
+        .None => assert false
+    }
+    assert connection_line_path(.Idle, .Straight, sangue.edge_path.PathOptions.default()) is .None
+}
+
+test "missing start handle yields idle" {
+    let nodes = two_nodes()
+    let state = start_connection(nodes, "missing", .None, .Source, sangue.geo.Point {}, .Strict)
+    assert !state.is_in_progress()
+}
+test "connections lookup by node, type and handle" {
+    let edges: Vec<sangue.model.Edge> = []
+    edges.push(sangue.model.Edge {
+        id: "e1"
+        source: "a"
+        target: "b"
+        source_handle: .Some("out")
+        target_handle: .Some("in")
+    })
+    edges.push(sangue.model.Edge { id: "e2", source: "a", target: "c", source_handle: .Some("out2") })
+    edges.push(sangue.model.Edge { id: "e3", source: "d", target: "a", target_handle: .Some("in") })
+
+    let all_a = connections_for_node(edges, "a", .None, .None)
+    assert all_a.len() == 3
+    let source_a = connections_for_node(edges, "a", .Some(.Source), .None)
+    assert source_a.len() == 2
+    let out = connections_for_node(edges, "a", .Some(.Source), Option.Some("out"))
+    assert out.len() == 1
+    assert out[0].edge_id == "e1"
+    assert out[0].source_handle is .Some("out")
+    let target_a = connections_for_node(edges, "a", .Some(.Target), .None)
+    assert target_a.len() == 1
+    assert target_a[0].edge_id == "e3"
+    let by_node = connections_for_node(edges, "b", .None, .None)
+    assert by_node.len() == 1
+    assert by_node[0].target == "b"
+    let none = connections_for_node(edges, "missing", .None, .None)
+    assert none.len() == 0
+}

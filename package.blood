@@ -1,0 +1,4 @@
+Package {
+    name: "sangue"
+    version: "0.1.0"
+}

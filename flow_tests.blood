@@ -1,0 +1,319 @@
+namespace sangue.flow
+
+priv fn base_flow() -> Flow {
+    let nodes: Vec<sangue.model.Node> = []
+    nodes.push(sangue.model.Node {
+        id: "a"
+        label: "A"
+        position: sangue.geo.Point {}
+        width: 100.0
+        height: 40.0
+    })
+    nodes.push(sangue.model.Node {
+        id: "b"
+        label: "B"
+        position: sangue.geo.Point { x: 200.0, y: 50.0 }
+        width: 80.0
+        height: 30.0
+    })
+    let edges: Vec<sangue.model.Edge> = []
+    edges.push(sangue.model.Edge.new("e1", "a", "b").with_label("one"))
+    Flow.new(800.0, 600.0).with_nodes(move nodes).with_edges(move edges)
+}
+
+test "selection basics" {
+    let f = base_flow()
+    f.select_node("a", false)
+    assert f.nodes[0].selected
+    assert !f.nodes[1].selected
+    let ids = f.selected_node_ids()
+    assert ids.len() == 1 && ids[0] == "a"
+
+    f.select_node("b", false)
+    assert !f.nodes[0].selected
+    assert f.nodes[1].selected
+
+    f.select_node("a", true)
+    assert f.nodes[0].selected && f.nodes[1].selected
+    f.toggle_node_selection("a")
+    assert !f.nodes[0].selected && f.nodes[1].selected
+
+    f.select_edge("e1", false)
+    assert f.edges[0].selected
+    f.clear_selection()
+    assert f.selected_node_ids().len() == 0
+    assert f.selected_edge_ids().len() == 0
+
+    f.select_all()
+    assert f.selected_node_ids().len() == 2
+    assert f.selected_edge_ids().len() == 1
+}
+
+test "select in rectangle and delete selection" {
+    let f = base_flow()
+    let rect = sangue.geo.Rect.new(0.0, 0.0, 150.0, 100.0)
+    f.select_in_rect(rect, false)
+    let ids = f.selected_node_ids()
+    assert ids.len() == 1 && ids[0] == "a"
+
+    // full viewport selects both nodes
+    f.select_in_rect(sangue.geo.Rect.new(0.0, 0.0, 800.0, 600.0), false)
+    assert f.selected_node_ids().len() == 2
+
+    f.delete_selection()
+    assert f.nodes.len() == 0
+    assert f.edges.len() == 0
+}
+
+test "delete node removes connected edges" {
+    let f = base_flow()
+    f.delete_node("a")
+    assert f.nodes.len() == 1
+    assert f.nodes[0].id == "b"
+    assert f.edges.len() == 0
+}
+
+test "drag flow moves nodes and ends dragging" {
+    let f = base_flow()
+    let started = f.start_node_drag("a", sangue.geo.Point { x: 50.0, y: 20.0 })
+    assert started
+    assert f.nodes[0].selected
+    assert f.drag_items.len() == 1
+    let moved = f.drag_to(sangue.geo.Point { x: 150.0, y: 120.0 })
+    assert moved
+    assert f.nodes[0].position.x == 100.0
+    assert f.nodes[0].position.y == 100.0
+    assert f.nodes[0].dragging
+    assert f.nodes[0].position_absolute.x == 100.0
+    f.end_node_drag()
+    assert f.drag_items.len() == 0
+    assert !f.nodes[0].dragging
+    assert f.nodes[0].position.x == 100.0
+}
+
+test "drag flow respects snap grid and multi selection" {
+    let f = base_flow().with_snap_to_grid(sangue.geo.Point { x: 10.0, y: 10.0 })
+    let _ = f.start_node_drag("a", sangue.geo.Point { x: 50.0, y: 20.0 })
+    let _ = f.drag_to(sangue.geo.Point { x: 147.0, y: 124.0 })
+    assert f.nodes[0].position.x == 100.0
+    assert f.nodes[0].position.y == 100.0
+    f.end_node_drag()
+
+    // multi-selection drag moves both selected nodes together
+    let f2 = base_flow()
+    f2.multi_selection_active = true
+    f2.select_node("a", true)
+    f2.select_node("b", true)
+    let _ = f2.start_node_drag("a", sangue.geo.Point { x: 10.0, y: 10.0 })
+    assert f2.drag_items.len() == 2
+    let _ = f2.drag_to(sangue.geo.Point { x: 30.0, y: 25.0 })
+    assert f2.nodes[0].position.x == 20.0
+    assert f2.nodes[0].position.y == 15.0
+    assert f2.nodes[1].position.x == 220.0
+    assert f2.nodes[1].position.y == 65.0
+    f2.end_node_drag()
+}
+
+test "connection flow adds an edge" {
+    let f = base_flow()
+    f.remove_edge("e1")
+    assert f.edges.len() == 0
+    let started = f.start_connection("a", .None, .Source, sangue.geo.Point { x: 50.0, y: 43.0 })
+    assert started
+    assert f.connection.is_in_progress()
+    // b is at (200, 50) with size 80x30; its top handle center is (240, 50)
+    f.update_connection(sangue.geo.Point { x: 241.0, y: 51.0 })
+    let line = f.connection_line()
+    assert line is .Some(e) && e.path.starts_with("M")
+    let finished = f.end_connection()
+    match finished {
+        .Some(connection) => {
+            assert connection.source == "a"
+            assert connection.target == "b"
+        }
+        .None => assert false
+    }
+    assert !f.connection.is_in_progress()
+    assert f.edges.len() == 1
+    assert f.edges[0].id == "xy-edge__a-b"
+
+    // connecting the same pair again does not add a duplicate edge
+    let _ = f.start_connection("a", .None, .Source, sangue.geo.Point { x: 50.0, y: 43.0 })
+    f.update_connection(sangue.geo.Point { x: 240.0, y: 50.0 })
+    let again = f.end_connection()
+    assert again is .Some(c) && c.source == "a"
+    assert f.edges.len() == 1
+}
+
+test "cancelled and invalid connections add nothing" {
+    let f = base_flow()
+    let _ = f.start_connection("a", .None, .Source, sangue.geo.Point { x: 50.0, y: 43.0 })
+    f.update_connection(sangue.geo.Point { x: 5000.0, y: 5000.0 })
+    assert f.end_connection() is .None
+    assert f.edges.len() == 1
+
+    let _ = f.start_connection("a", .None, .Source, sangue.geo.Point { x: 50.0, y: 43.0 })
+    f.cancel_connection()
+    assert !f.connection.is_in_progress()
+}
+
+test "edge positions and paths" {
+    let f = base_flow()
+    let pos = f.edge_position(f.edges[0].clone())
+    match pos {
+        .Some(p) => {
+            assert p.source_x == 50.0
+            assert p.source_y == 43.0
+            assert p.target_x == 240.0
+            assert p.target_y == 47.0
+            assert p.source_position == .Bottom
+            assert p.target_position == .Top
+        }
+        .None => assert false
+    }
+    let path = f.edge_path(f.edges[0].clone())
+    match path {
+        .Some(e) => {
+            assert e.path.starts_with("M50.0,43.0 C")
+            assert e.label_x > 0.0
+        }
+        .None => assert false
+    }
+}
+
+test "viewport helpers and fit view" {
+    let f = base_flow()
+    f.pan_by(sangue.geo.Point { x: 20.0, y: 10.0 })
+    assert f.viewport.x == 20.0 || f.viewport.x == 0.0
+    f.zoom_to(1.5)
+    assert f.viewport.zoom == 1.5
+    f.zoom_in()
+    assert f.viewport.zoom > 1.5
+    let zoom_after_in = f.viewport.zoom
+    f.zoom_out()
+    assert f.viewport.zoom < zoom_after_in
+    f.set_center(100.0, 40.0, Option.Some(1.0))
+    assert f.viewport.zoom == 1.0
+    // (100, 40) maps to viewport center (400, 300)
+    assert 100.0 * f.viewport.zoom + f.viewport.x == 400.0
+    assert 40.0 * f.viewport.zoom + f.viewport.y == 300.0
+
+    let fitted = f.fit_view(sangue.geo.Padding.all(0.0), false, [])
+    assert fitted
+    assert f.viewport.zoom == 2.0
+    assert f.viewport.x == 120.0
+    assert f.viewport.y == 220.0
+
+    let empty = Flow.new(800.0, 600.0)
+    assert !empty.fit_view(sangue.geo.Padding.all(0.0), false, [])
+}
+
+test "wheel events zoom or pan on scroll" {
+    let f = base_flow()
+    let changed = f.handle_wheel(sangue.geo.Point { x: 400.0, y: 300.0 }, 0.0, -100.0, 0u8, false, false, false)
+    assert changed
+    assert f.viewport.zoom > 1.0
+
+    let p = base_flow()
+    p.pan_on_scroll = true
+    let panned = p.handle_wheel(sangue.geo.Point { x: 400.0, y: 300.0 }, 0.0, 100.0, 0u8, false, false, false)
+    assert panned
+    assert p.viewport.zoom == 1.0
+    assert p.viewport.y < 0.0 || p.viewport.y == 0.0
+}
+
+test "resize flow computes and applies dimensions" {
+    let f = base_flow()
+    let start = f.resize_start("a", sangue.geo.Point { x: 100.0, y: 40.0 })
+    match start {
+        .Some(s) => {
+            assert s.width == 100.0
+            assert s.height == 40.0
+            assert s.pointer_x == 100.0
+            assert s.pointer_y == 40.0
+            assert s.aspect_ratio == 2.5
+        }
+        .None => assert false
+    }
+    let s = start ?? sangue.resize.ResizeStartValues {}
+    let resized = f.resize_step(
+        "a",
+        .BottomRight,
+        s,
+        sangue.geo.Point { x: 140.0, y: 60.0 },
+        sangue.resize.ResizeBoundaries.default(),
+        false,
+    )
+    match resized {
+        .Some(r) => {
+            assert r.width == 140.0
+            assert r.height == 60.0
+            assert r.x == 0.0
+            assert r.y == 0.0
+            f.resize_node("a", r)
+        }
+        .None => assert false
+    }
+    assert f.nodes[0].width == 140.0
+    assert f.nodes[0].height == 60.0
+    match f.nodes[0].measured_width {
+        .Some(v) => assert v == 140.0
+        .None => assert false
+    }
+}
+
+test "minimap geometry from flow" {
+    let f = base_flow()
+    let g = f.minimap_geometry(sangue.minimap.MinimapOptions.default())
+    assert g.bounding_rect.width == 800.0
+    assert g.view_scale == 4.0
+    assert g.x == -20.0
+}
+
+test "remove edge and add edge" {
+    let f = base_flow()
+    let added = f.add_edge(sangue.model.Edge.new("e2", "b", "a"))
+    assert added
+    assert f.edges.len() == 2
+    let duplicate = f.add_edge(sangue.model.Edge.new("e3", "a", "b"))
+    assert !duplicate
+    assert f.edges.len() == 2
+    f.remove_edge("e2")
+    assert f.edges.len() == 1
+    assert f.edges[0].id == "e1"
+}
+test "change parent keeps absolute position" {
+    let nodes: Vec<sangue.model.Node> = []
+    nodes.push(sangue.model.Node {
+        id: "parent"
+        position: sangue.geo.Point { x: 100.0, y: 100.0 }
+        width: 200.0
+        height: 200.0
+    })
+    nodes.push(sangue.model.Node {
+        id: "child"
+        position: sangue.geo.Point { x: 150.0, y: 150.0 }
+        width: 50.0
+        height: 50.0
+    })
+    let f = Flow.new(800.0, 600.0).with_nodes(move nodes)
+
+    f.change_parent("child", Option.Some("parent"))
+    assert f.nodes[1].parent_id is .Some("parent")
+    assert f.nodes[1].position.x == 50.0
+    assert f.nodes[1].position.y == 50.0
+    assert f.nodes[1].position_absolute.x == 150.0
+    assert f.nodes[1].position_absolute.y == 150.0
+    assert f.nodes[0].is_parent
+
+    // reparenting to itself is ignored
+    f.change_parent("child", Option.Some("child"))
+    assert f.nodes[1].parent_id is .Some("parent")
+
+    // clearing the parent restores an absolute position
+    f.change_parent("child", .None)
+    assert f.nodes[1].parent_id is .None
+    assert f.nodes[1].position.x == 150.0
+    assert f.nodes[1].position.y == 150.0
+    assert f.nodes[1].position_absolute.x == 150.0
+}

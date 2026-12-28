@@ -1,0 +1,174 @@
+namespace sangue.demo
+
+/// A small showcase flow: two branches that merge and finish, with every edge style.
+pub fn example_flow() -> sangue.flow.Flow {
+    let nodes: Vec<sangue.model.Node> = []
+    nodes.push(sangue.model.Node {
+        id: "start"
+        label: "Start"
+        position: sangue.geo.Point { x: 0.0, y: 120.0 }
+        width: 150.0
+        height: 50.0
+        source_position: .Right
+        target_position: .Left
+    })
+    nodes.push(sangue.model.Node {
+        id: "validate"
+        label: "Validate"
+        position: sangue.geo.Point { x: 220.0, y: 40.0 }
+        width: 170.0
+        height: 60.0
+        source_position: .Right
+        target_position: .Left
+    })
+    nodes.push(sangue.model.Node {
+        id: "review"
+        label: "Review"
+        position: sangue.geo.Point { x: 220.0, y: 200.0 }
+        width: 170.0
+        height: 60.0
+        source_position: .Right
+        target_position: .Left
+    })
+    nodes.push(sangue.model.Node {
+        id: "merge"
+        label: "Merge"
+        position: sangue.geo.Point { x: 460.0, y: 120.0 }
+        width: 150.0
+        height: 50.0
+        source_position: .Right
+        target_position: .Left
+        selected: true
+    })
+    nodes.push(sangue.model.Node {
+        id: "done"
+        label: "Done"
+        position: sangue.geo.Point { x: 680.0, y: 120.0 }
+        width: 140.0
+        height: 50.0
+        target_position: .Left
+    })
+
+    let edges: Vec<sangue.model.Edge> = []
+    edges.push(sangue.model.Edge {
+        id: "e-start-validate"
+        source: "start"
+        target: "validate"
+        label: "submit"
+        marker_end: .Some(sangue.model.EdgeMarker.new(.ArrowClosed).with_color("#64748b"))
+    })
+    edges.push(sangue.model.Edge {
+        id: "e-start-review"
+        source: "start"
+        target: "review"
+        edge_style: .SmoothStep
+        animated: true
+        marker_end: .Some(sangue.model.EdgeMarker.new(.Arrow).with_color("#94a3b8"))
+        path_options: sangue.edge_path.PathOptions { offset: 28.0, border_radius: 6.0, ..sangue.edge_path.PathOptions {} }
+    })
+    edges.push(sangue.model.Edge {
+        id: "e-validate-merge"
+        source: "validate"
+        target: "merge"
+        edge_style: .Step
+        marker_end: .Some(sangue.model.EdgeMarker.new(.ArrowClosed).with_color("#2563eb"))
+    })
+    edges.push(sangue.model.Edge {
+        id: "e-review-merge"
+        source: "review"
+        target: "merge"
+        edge_style: .SmoothStep
+        label: "approved"
+        marker_end: .Some(sangue.model.EdgeMarker.new(.ArrowClosed).with_color("#64748b"))
+    })
+    edges.push(sangue.model.Edge {
+        id: "e-merge-done"
+        source: "merge"
+        target: "done"
+        edge_style: .Straight
+        selected: true
+        marker_end: .Some(sangue.model.EdgeMarker.new(.ArrowClosed).with_color("#2563eb"))
+    })
+
+    let f = sangue.flow.Flow.new(900.0, 480.0).with_nodes(move nodes).with_edges(move edges)
+    let _ = f.fit_view(sangue.geo.Padding.all(24.0), false, [])
+    f
+}
+
+pub fn example_svg_options() -> sangue.svg.SvgOptions {
+    let base = sangue.svg.SvgOptions.default()
+    sangue.svg.SvgOptions {
+        node_fill: "#ffffff"
+        node_stroke: "#94a3b8"
+        node_selected_stroke: "#2563eb"
+        node_text_color: "#0f172a"
+        edge_color: "#64748b"
+        edge_selected_color: "#2563eb"
+        background_color: "#f8fafc"
+        background_pattern_color: "#e2e8f0"
+        font_family: "Inter, ui-sans-serif, system-ui, sans-serif"
+        ..base
+    }
+}
+
+/// The showcase flow rendered as an SVG document.
+pub fn example_svg() -> str {
+    sangue.svg.to_svg(example_flow(), example_svg_options())
+}
+
+/// The showcase flow rendered as a minimap SVG document.
+pub fn example_minimap_svg() -> str {
+    sangue.svg.minimap_svg(
+        example_flow(),
+        sangue.minimap.MinimapOptions.default(),
+        sangue.svg.MinimapSvgOptions.default(),
+    )
+}
+
+pub fn example_html() -> str {
+    "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Sangue Flow - xyflow port in Blood</title>\n</head>\n<body style=\"margin:0;padding:24px;background:#f8fafc;font-family:system-ui,sans-serif\">\n<h1 style=\"font-size:18px;color:#0f172a\">Sangue Flow</h1>\n<p style=\"color:#475569\">A port of xyflow's flow graph model, geometry and rendering to Blood.</p>\n<img src=\"basic-flow.svg\" alt=\"Sample flow diagram\" style=\"max-width:100%;border:1px solid #e2e8f0;border-radius:8px;background:white\">\n<p><img src=\"basic-flow-minimap.svg\" width=\"200\" height=\"150\" alt=\"Minimap\"></p>\n</body>\n</html>\n"
+}
+
+/// Write the example files. Arguments: [flow.svg] [minimap.svg] [index.html].
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let svg_path = if args.len() > 0 { args[0].clone() } else { "examples/basic-flow.svg" }
+        let minimap_path = if args.len() > 1 { args[1].clone() } else { "examples/basic-flow-minimap.svg" }
+        let html_path = if args.len() > 2 { args[2].clone() } else { "examples/index.html" }
+
+        let svg_result = try { std.sys.Fs.write(svg_path, std.bytes.of_str(example_svg()))? }
+        if svg_result.is_err() {
+            std.sys.Stdio.eprintln("sangue: failed to write ${svg_path}")
+            return 1
+        }
+        let minimap_result = try { std.sys.Fs.write(minimap_path, std.bytes.of_str(example_minimap_svg()))? }
+        if minimap_result.is_err() {
+            std.sys.Stdio.eprintln("sangue: failed to write ${minimap_path}")
+            return 1
+        }
+        let html_result = try { std.sys.Fs.write(html_path, std.bytes.of_str(example_html()))? }
+        if html_result.is_err() {
+            std.sys.Stdio.eprintln("sangue: failed to write ${html_path}")
+            return 1
+        }
+        0
+    }
+}
+
+test "example flow has nodes and edges" {
+    let f = example_flow()
+    assert f.nodes.len() == 5
+    assert f.edges.len() == 5
+    let svg = example_svg()
+    assert svg.starts_with("<svg ")
+    assert svg.contains("data-node-id=\"start\"")
+    assert svg.contains("data-node-id=\"done\"")
+    assert svg.contains("class=\"sangue-edge selected animated\"") || svg.contains("class=\"sangue-edge selected\"")
+    assert svg.contains("class=\"sangue-edge animated\"")
+    assert svg.contains("<marker id=\"sangue-marker-arrowclosed-64748b-12.5-12.5-1\"")
+    let mini = example_minimap_svg()
+    assert mini.contains("class=\"sangue-minimap\"")
+    let html = example_html()
+    assert html.contains("basic-flow.svg")
+}

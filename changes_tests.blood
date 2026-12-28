@@ -1,0 +1,242 @@
+namespace sangue.changes
+
+priv fn node_ab() -> Vec<sangue.model.Node> {
+    let nodes: Vec<sangue.model.Node> = []
+    nodes.push(sangue.model.Node {
+        id: "a"
+        label: "A"
+        position: sangue.geo.Point { x: 0.0, y: 0.0 }
+        width: 100.0
+        height: 40.0
+    })
+    nodes.push(sangue.model.Node {
+        id: "b"
+        label: "B"
+        position: sangue.geo.Point { x: 200.0, y: 100.0 }
+        width: 80.0
+        height: 30.0
+    })
+    nodes
+}
+
+test "apply position, select and dimensions" {
+    let changes: Vec<NodeChange> = []
+    changes.push(node_select_change("a", true))
+    changes.push(node_position_change("a", sangue.geo.Point { x: 10.0, y: 20.0 }))
+    changes.push(node_dimension_attributes_change(
+        "b",
+        sangue.geo.Dimensions { width: 120.0, height: 50.0 },
+        .Both,
+    ))
+    let nodes = apply_node_changes(move node_ab(), changes)
+    assert nodes.len() == 2
+    assert nodes[0].selected
+    assert nodes[0].position.x == 10.0
+    assert nodes[0].position.y == 20.0
+    match nodes[1].measured_width {
+        .Some(v) => assert v == 120.0
+        .None => assert false
+    }
+    assert nodes[1].width == 120.0
+    assert nodes[1].height == 50.0
+}
+
+test "apply update and data" {
+    let changes: Vec<NodeChange> = []
+    changes.push(node_update_change("a", NodePatch.default().with_label("Alpha")))
+    changes.push(node_data_change("b", "Beta"))
+    let nodes = apply_node_changes(move node_ab(), changes)
+    assert nodes[0].label == "Alpha"
+    assert nodes[1].label == "Beta"
+}
+
+test "apply replace remove add and duplicate add" {
+    let changes: Vec<NodeChange> = []
+    changes.push(node_replace_change(sangue.model.Node.new("a", 5.0, 6.0, 20.0, 20.0)))
+    changes.push(node_select_change("a", true))
+    changes.push(node_remove_change("b"))
+    changes.push(node_add_change(sangue.model.Node.new("c", 50.0, 50.0, 10.0, 10.0)))
+    changes.push(node_add_change(sangue.model.Node.new("d", 60.0, 60.0, 10.0, 10.0)))
+    changes.push(node_add_change(sangue.model.Node.new("d", 70.0, 70.0, 10.0, 10.0)))
+    let nodes = apply_node_changes(move node_ab(), changes)
+    assert nodes.len() == 3
+    assert nodes[0].id == "a"
+    assert nodes[0].position.x == 5.0
+    assert nodes[0].selected
+    assert nodes[1].id == "c"
+    assert nodes[2].id == "d"
+    assert nodes[2].position.x == 70.0
+}
+
+test "remove wins over add for the same id" {
+    let changes: Vec<NodeChange> = []
+    changes.push(node_add_change(sangue.model.Node.new("a", 1.0, 1.0, 10.0, 10.0)))
+    changes.push(node_remove_change("a"))
+    let nodes = apply_node_changes(move node_ab(), changes)
+    assert nodes.len() == 1
+    assert nodes[0].id == "b"
+}
+
+test "add of existing id keeps existing node and applies changes" {
+    let changes: Vec<NodeChange> = []
+    changes.push(node_add_change(sangue.model.Node.new("a", 999.0, 999.0, 10.0, 10.0)))
+    changes.push(node_select_change("a", true))
+    let nodes = apply_node_changes(move node_ab(), changes)
+    assert nodes.len() == 2
+    assert nodes[0].position.x == 0.0
+    assert nodes[0].selected
+}
+
+test "apply edge changes" {
+    let edges: Vec<sangue.model.Edge> = []
+    edges.push(sangue.model.Edge.new("e1", "a", "b").with_label("one"))
+    edges.push(sangue.model.Edge.new("e2", "b", "a"))
+
+    let changes: Vec<EdgeChange> = []
+    changes.push(edge_select_change("e1", true))
+    let patch = EdgePatch {
+        label: .Some("first")
+        animated: .Some(true)
+        edge_style: .Some(.SmoothStep)
+        path_options: .Some(sangue.edge_path.PathOptions { border_radius: 10.0, ..sangue.edge_path.PathOptions {} })
+    }
+    changes.push(edge_update_change("e1", patch))
+    changes.push(edge_remove_change("e2"))
+    changes.push(edge_add_change(sangue.model.Edge.new("e3", "a", "c")))
+    let edges = apply_edge_changes(move edges, changes)
+    assert edges.len() == 2
+    assert edges[0].id == "e1"
+    assert edges[0].selected
+    assert edges[0].label == "first"
+    assert edges[0].animated
+    assert edges[0].edge_style == .SmoothStep
+    assert edges[0].path_options.border_radius == 10.0
+    assert edges[1].id == "e3"
+}
+
+test "selection and deselection changes" {
+    let nodes = node_ab()
+    let changes = node_selection_changes(nodes, ["b"])
+    assert changes.len() == 1
+    match changes[0] {
+        .Select { id, selected } => {
+            assert id == "b"
+            assert selected
+        }
+        _ => assert false
+    }
+
+    let selected: Vec<sangue.model.Node> = []
+    selected.push(sangue.model.Node { id: "a", position: sangue.geo.Point {}, selected: true, width: 1.0, height: 1.0 })
+    selected.push(sangue.model.Node { id: "b", position: sangue.geo.Point {}, selected: true, width: 1.0, height: 1.0 })
+    let deselect = node_deselection_changes(selected)
+    assert deselect.len() == 2
+    let one = node_deselection_changes_for(selected, ["b"])
+    assert one.len() == 1
+    match one[0] {
+        .Select { id, .. } => assert id == "b"
+        _ => assert false
+    }
+
+    let edges: Vec<sangue.model.Edge> = []
+    edges.push(sangue.model.Edge.new("e1", "a", "b"))
+    edges.push(sangue.model.Edge.new("e2", "b", "a"))
+    let edge_changes = edge_selection_changes(edges, ["e2"])
+    assert edge_changes.len() == 1
+
+    let selected_edges: Vec<sangue.model.Edge> = []
+    selected_edges.push(sangue.model.Edge { id: "e1", source: "a", target: "b", selected: true })
+    let edge_deselect = edge_deselection_changes(selected_edges)
+    assert edge_deselect.len() == 1
+}
+
+test "changeset accumulates and applies" {
+    let set = NodeChangeset.new()
+    set.push(node_select_change("a", true))
+    set.push(node_remove_change("b"))
+    assert set.len() == 2
+    assert !set.is_empty()
+    let nodes = set.apply_to(move node_ab())
+    assert nodes.len() == 1
+    assert nodes[0].selected
+    set.clear()
+    assert set.is_empty()
+
+    let edges: Vec<sangue.model.Edge> = []
+    edges.push(sangue.model.Edge.new("e1", "a", "b"))
+    let eset = EdgeChangeset.new()
+    eset.push(edge_select_change("e1", true))
+    let edges = eset.apply_to(move edges)
+    assert edges[0].selected
+}
+
+test "expand parent grows around a child and moves siblings" {
+    let nodes: Vec<sangue.model.Node> = []
+    nodes.push(sangue.model.Node {
+        id: "parent"
+        position: sangue.geo.Point {}
+        width: 100.0
+        height: 100.0
+    })
+    nodes.push(sangue.model.Node {
+        id: "child"
+        position: sangue.geo.Point { x: -20.0, y: -10.0 }
+        width: 50.0
+        height: 50.0
+        parent_id: .Some("parent")
+        expand_parent: true
+        extent: .Parent
+    })
+    nodes.push(sangue.model.Node {
+        id: "sibling"
+        position: sangue.geo.Point { x: 10.0, y: 10.0 }
+        width: 20.0
+        height: 20.0
+        parent_id: .Some("parent")
+    })
+
+    let children: Vec<ExpandParentChild> = []
+    children.push(ExpandParentChild {
+        id: "child"
+        parent_id: "parent"
+        rect: sangue.geo.Rect { x: -20.0, y: -10.0, width: 50.0, height: 50.0 }
+    })
+    let changes = handle_expand_parent(children, nodes, sangue.geo.Point {})
+    // one position change for the parent, one for the sibling, one dimension change for the parent
+    assert changes.len() == 3
+    let saw_parent_position = false
+    let saw_sibling_position = false
+    let saw_parent_dimensions = false
+    for i in 0..changes.len() {
+        match changes[i].clone() {
+            .Position { id, position, .. } => {
+                if id == "parent" {
+                    saw_parent_position = true
+                    assert position is .Some(p) && p.x == -20.0 && p.y == -10.0
+                } else if id == "sibling" {
+                    saw_sibling_position = true
+                    assert position is .Some(p) && p.x == 30.0 && p.y == 20.0
+                } else {
+                    assert false
+                }
+            }
+            .Dimensions { id, dimensions, set_attributes, .. } => {
+                if id == "parent" {
+                    saw_parent_dimensions = true
+                    assert set_attributes == .Both
+                    match dimensions {
+                        .Some(d) => {
+                            assert d.width == 120.0
+                            assert d.height == 110.0
+                        }
+                        .None => assert false
+                    }
+                } else {
+                    assert false
+                }
+            }
+            _ => assert false
+        }
+    }
+    assert saw_parent_position && saw_sibling_position && saw_parent_dimensions
+}

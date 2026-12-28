@@ -1,0 +1,161 @@
+namespace sangue.drag
+
+priv fn setup() -> Vec<sangue.model.Node> {
+    let nodes: Vec<sangue.model.Node> = []
+    nodes.push(sangue.model.Node {
+        id: "a"
+        position: sangue.geo.Point {}
+        width: 100.0
+        height: 40.0
+    })
+    nodes.push(sangue.model.Node {
+        id: "b"
+        position: sangue.geo.Point { x: 200.0, y: 0.0 }
+        width: 100.0
+        height: 40.0
+    })
+    sangue.graph.update_internals(mut nodes, sangue.graph.InternalsOptions.default())
+    nodes
+}
+
+test "drag items pick the node and selected peers" {
+    let nodes = setup()
+    let items = get_drag_items(nodes, DragOptions.default(), sangue.geo.Point { x: 50.0, y: 20.0 }, Option.Some("a"), false)
+    assert items.len() == 1
+    assert items[0].id == "a"
+    assert items[0].distance.x == 50.0
+    assert items[0].distance.y == 20.0
+
+    // selected peers move too
+    nodes[0].selected = true
+    nodes[1].selected = true
+    let both = get_drag_items(nodes, DragOptions.default(), sangue.geo.Point { x: 50.0, y: 20.0 }, Option.Some("a"), false)
+    assert both.len() == 2
+
+    // when dragging an unselected node, only that node is dragged
+    let unselected = get_drag_items(nodes, DragOptions.default(), sangue.geo.Point { x: 50.0, y: 20.0 }, Option.Some("a"), true)
+    assert unselected.len() == 1
+    assert unselected[0].id == "a"
+}
+
+test "undrattable nodes and children of selected parents are skipped" {
+    let nodes = setup()
+    nodes[0].draggable = false
+    nodes[0].selected = true
+    nodes[1].selected = true
+    let without_draggable = get_drag_items(nodes, DragOptions.default(), sangue.geo.Point { x: 1.0, y: 1.0 }, Option.Some("a"), false)
+    assert without_draggable.len() == 1
+    assert without_draggable[0].id == "b"
+    let globally_disabled = DragOptions { nodes_draggable: false }
+    let none = get_drag_items(nodes, globally_disabled, sangue.geo.Point { x: 1.0, y: 1.0 }, Option.Some("a"), false)
+    assert none.len() == 0
+
+    let family: Vec<sangue.model.Node> = []
+    family.push(sangue.model.Node { id: "parent", position: sangue.geo.Point {}, width: 100.0, height: 100.0, selected: true })
+    family.push(sangue.model.Node {
+        id: "child"
+        position: sangue.geo.Point { x: 10.0, y: 10.0 }
+        width: 20.0
+        height: 20.0
+        parent_id: .Some("parent")
+        selected: true
+    })
+    sangue.graph.update_internals(mut family, sangue.graph.InternalsOptions.default())
+    assert is_parent_selected(family[1], family)
+    let items = get_drag_items(family, DragOptions.default(), sangue.geo.Point { x: 5.0, y: 5.0 }, Option.Some("parent"), false)
+    assert items.len() == 1
+    assert items[0].id == "parent"
+}
+
+test "updating drag items moves and clamps" {
+    let nodes = setup()
+    let items = get_drag_items(nodes, DragOptions.default(), sangue.geo.Point { x: 50.0, y: 20.0 }, Option.Some("a"), false)
+    let changed = update_drag_items(mut items, nodes, sangue.geo.Point { x: 150.0, y: 120.0 }, DragOptions.default())
+    assert changed
+    assert items[0].position.x == 100.0
+    assert items[0].position.y == 100.0
+    assert items[0].position_absolute.x == 100.0
+    assert items[0].position_absolute.y == 100.0
+    let unchanged = update_drag_items(mut items, nodes, sangue.geo.Point { x: 150.0, y: 120.0 }, DragOptions.default())
+    assert !unchanged
+}
+
+test "snap to grid and shared snap offset for multi drag" {
+    let nodes = setup()
+    let opts = DragOptions { snap_to_grid: true, snap_grid: sangue.geo.Point { x: 10.0, y: 10.0 } }
+    let items = get_drag_items(nodes, opts, sangue.geo.Point { x: 50.0, y: 20.0 }, Option.Some("a"), false)
+    let _ = update_drag_items(mut items, nodes, sangue.geo.Point { x: 147.0, y: 124.0 }, opts)
+    assert items[0].position.x == 100.0
+    assert items[0].position.y == 100.0
+
+    nodes[0].selected = true
+    nodes[1].selected = true
+    let many = get_drag_items(nodes, opts, sangue.geo.Point { x: 10.0, y: 10.0 }, Option.Some("a"), false)
+    assert many.len() == 2
+    let _ = update_drag_items(mut many, nodes, sangue.geo.Point { x: 25.0, y: 30.0 }, opts)
+    // both move by the same snapped amount: a -> 20,20 and b -> 220,20
+    assert many[0].position.x == 20.0
+    assert many[0].position.y == 20.0
+    assert many[1].position.x == 220.0
+    assert many[1].position.y == 20.0
+}
+
+test "extent bounds limit the drag" {
+    let nodes: Vec<sangue.model.Node> = []
+    nodes.push(sangue.model.Node {
+        id: "a"
+        position: sangue.geo.Point {}
+        width: 100.0
+        height: 40.0
+        extent: .Bounds(sangue.geo.Extent {
+            min: sangue.geo.Point { x: 0.0, y: 0.0 }
+            max: sangue.geo.Point { x: 200.0, y: 200.0 }
+        })
+    })
+    sangue.graph.update_internals(mut nodes, sangue.graph.InternalsOptions.default())
+    let items = get_drag_items(nodes, DragOptions.default(), sangue.geo.Point { x: 10.0, y: 10.0 }, Option.Some("a"), false)
+    let _ = update_drag_items(mut items, nodes, sangue.geo.Point { x: -50.0, y: 500.0 }, DragOptions.default())
+    assert items[0].position.x == 0.0
+    assert items[0].position.y == 160.0
+    assert items[0].position_absolute.x == 0.0
+    assert items[0].position_absolute.y == 160.0
+}
+
+test "global node extent applies to drags" {
+    let nodes = setup()
+    let extent = sangue.geo.Extent {
+        min: sangue.geo.Point { x: 0.0, y: 0.0 }
+        max: sangue.geo.Point { x: 300.0, y: 300.0 }
+    }
+    let opts = DragOptions { node_extent: .Some(extent) }
+    let items = get_drag_items(nodes, opts, sangue.geo.Point { x: 50.0, y: 20.0 }, Option.Some("a"), false)
+    let _ = update_drag_items(mut items, nodes, sangue.geo.Point { x: 500.0, y: 500.0 }, opts)
+    assert items[0].position.x == 200.0
+    assert items[0].position.y == 260.0
+}
+
+test "drag changes and snapshots" {
+    let nodes = setup()
+    nodes[0].selected = true
+    nodes[1].selected = true
+    let items = get_drag_items(nodes, DragOptions.default(), sangue.geo.Point { x: 50.0, y: 20.0 }, Option.Some("a"), false)
+    let _ = update_drag_items(mut items, nodes, sangue.geo.Point { x: 70.0, y: 40.0 }, DragOptions.default())
+    let changes = drag_changes(items, false)
+    assert changes.len() == 2
+    let updated = sangue.changes.apply_node_changes(move nodes, changes)
+    assert updated[0].position.x == 20.0
+    assert updated[0].position.y == 20.0
+    assert !updated[0].dragging
+    assert updated[1].position.x == 220.0
+    assert updated[1].position.y == 20.0
+
+    let nodes2 = setup()
+    let items2 = get_drag_items(nodes2, DragOptions.default(), sangue.geo.Point { x: 50.0, y: 20.0 }, Option.Some("a"), false)
+    let _ = update_drag_items(mut items2, nodes2, sangue.geo.Point { x: 80.0, y: 60.0 }, DragOptions.default())
+    let snapshots = drag_node_snapshots(items2, nodes2, true)
+    assert snapshots.len() == 1
+    assert snapshots[0].id == "a"
+    assert snapshots[0].position.x == 30.0
+    assert snapshots[0].position.y == 40.0
+    assert snapshots[0].dragging
+}

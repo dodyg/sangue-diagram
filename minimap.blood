@@ -1,0 +1,189 @@
+namespace sangue.minimap
+
+/// Position and scale information for rendering a minimap.
+@derive(Copy) pub struct MinimapGeometry {
+    pub view_bounds: sangue.geo.Rect
+    pub bounding_rect: sangue.geo.Rect
+    pub view_scale: f64 = 1.0
+    pub view_width: f64 = 0.0
+    pub view_height: f64 = 0.0
+    pub offset: f64 = 0.0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub element_width: f64 = 200.0
+    pub element_height: f64 = 150.0
+}
+
+/// One node as drawn in the minimap.
+@derive(Copy) pub struct MiniNodeRect {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+}
+
+/// Options for minimap geometry.
+@derive(Copy) pub struct MinimapOptions {
+    pub width: f64 = 200.0
+    pub height: f64 = 150.0
+    pub offset_scale: f64 = 5.0
+}
+
+pub fn MinimapOptions.default() -> MinimapOptions { MinimapOptions {} }
+
+/// Compute the minimap viewBox, which encloses all visible nodes and the current viewport.
+pub fn minimap_geometry(
+    nodes: [sangue.model.Node],
+    viewport: sangue.geo.Viewport,
+    flow_width: f64,
+    flow_height: f64,
+    options: MinimapOptions,
+) -> MinimapGeometry {
+    let view_bounds = sangue.panzoom.visible_rect(viewport, flow_width, flow_height)
+
+    let has_visible = false
+    for i in 0..nodes.len() {
+        if !nodes[i].hidden {
+            has_visible = true
+        }
+    }
+    let bounding_rect = if has_visible {
+        sangue.geo.bounds_of_rects(sangue.graph.get_internal_nodes_bounds(nodes, false), view_bounds)
+    } else {
+        view_bounds
+    }
+
+    let element_width = options.width
+    let element_height = options.height
+    let scaled_width = if element_width > 0.0 { bounding_rect.width / element_width } else { 0.0 }
+    let scaled_height = if element_height > 0.0 { bounding_rect.height / element_height } else { 0.0 }
+    let view_scale = std.f64.max(scaled_width, scaled_height)
+    let view_width = view_scale * element_width
+    let view_height = view_scale * element_height
+    let offset = options.offset_scale * view_scale
+    let x = bounding_rect.x - (view_width - bounding_rect.width) / 2.0 - offset
+    let y = bounding_rect.y - (view_height - bounding_rect.height) / 2.0 - offset
+    let width = view_width + offset * 2.0
+    let height = view_height + offset * 2.0
+
+    MinimapGeometry {
+        view_bounds
+        bounding_rect
+        view_scale
+        view_width
+        view_height
+        offset
+        x
+        y
+        width
+        height
+        element_width
+        element_height
+    }
+}
+
+/// SVG viewBox string for a minimap geometry.
+pub fn minimap_view_box(g: MinimapGeometry) -> str {
+    "${g.x} ${g.y} ${g.width} ${g.height}"
+}
+
+/// SVG mask path that dims everything outside the current viewport.
+pub fn minimap_mask_path(g: MinimapGeometry) -> str {
+    let x = g.x
+    let y = g.y
+    let w = g.width
+    let h = g.height
+    let off = g.offset
+    let vb = g.view_bounds
+    // The outer rectangle uses a larger margin so the mask covers the whole minimap.
+    "M${x - off},${y - off}h${w + off * 2.0}v${h + off * 2.0}h${-(w + off * 2.0)}z M${vb.x},${vb.y}h${vb.width}v${vb.height}h${-vb.width}z"
+}
+
+/// Absolute rects of all non-hidden nodes, for drawing minimap nodes.
+pub fn minimap_node_rects(nodes: [sangue.model.Node]) -> Vec<MiniNodeRect> {
+    let result: Vec<MiniNodeRect> = []
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if node.hidden {
+            continue
+        }
+        let position = sangue.graph.node_absolute_position(node, sangue.geo.Point {})
+        let dimensions = sangue.graph.node_dimensions(node)
+        result.push(MiniNodeRect { x: position.x, y: position.y, width: dimensions.width, height: dimensions.height })
+    }
+    result
+}
+
+/// Convert a flow point into minimap element pixels (0..element_width, 0..element_height).
+pub fn flow_to_minimap(
+    point: sangue.geo.Point,
+    g: MinimapGeometry,
+    element_width: f64,
+    element_height: f64,
+) -> sangue.geo.Point {
+    if g.width == 0.0 || g.height == 0.0 {
+        return sangue.geo.Point {}
+    }
+    sangue.geo.Point {
+        x: (point.x - g.x) / g.width * element_width
+        y: (point.y - g.y) / g.height * element_height
+    }
+}
+
+/// Convert minimap element pixels back into flow coordinates.
+pub fn minimap_to_flow(
+    point: sangue.geo.Point,
+    g: MinimapGeometry,
+    element_width: f64,
+    element_height: f64,
+) -> sangue.geo.Point {
+    sangue.geo.Point {
+        x: point.x / element_width * g.width + g.x
+        y: point.y / element_height * g.height + g.y
+    }
+}
+
+/// New zoom from a wheel/trackpad gesture over the minimap.
+pub fn minimap_zoom(
+    current_zoom: f64,
+    delta_y: f64,
+    delta_mode: u8,
+    ctrl: bool,
+    is_mac: bool,
+    zoom_step: f64,
+) -> f64 {
+    let factor = if ctrl && is_mac { 10.0 } else { 1.0 }
+    let unit = if delta_mode == 1u8 { 0.05 } else if delta_mode != 0u8 { 1.0 } else { 0.002 }
+    let pinch_delta = -delta_y * unit * zoom_step
+    current_zoom * (2.0f64).pow(pinch_delta * factor)
+}
+
+/// Pan the main viewport by dragging over the minimap.
+pub fn minimap_pan(
+    viewport: sangue.geo.Viewport,
+    pan_delta: sangue.geo.Point,
+    view_scale: f64,
+    inverse_pan: bool,
+    flow_width: f64,
+    flow_height: f64,
+    translate_extent: sangue.geo.Extent,
+    min_zoom: f64,
+    max_zoom: f64,
+) -> sangue.geo.Viewport {
+    let zoom_factor = std.f64.max(viewport.zoom, viewport.zoom.ln())
+    let move_scale = view_scale * zoom_factor * (if inverse_pan { -1.0 } else { 1.0 })
+    let viewport_width = flow_width
+    let viewport_height = flow_height
+    let extent = sangue.geo.Extent {
+        min: sangue.geo.Point { x: 0.0, y: 0.0 }
+        max: sangue.geo.Point { x: viewport_width, y: viewport_height }
+    }
+    let next = sangue.geo.Viewport {
+        x: viewport.x - pan_delta.x * move_scale
+        y: viewport.y - pan_delta.y * move_scale
+        zoom: viewport.zoom
+    }
+    sangue.panzoom.set_viewport_constrained(next, min_zoom, max_zoom, extent, translate_extent)
+}
