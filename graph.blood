@@ -1,0 +1,1049 @@
+namespace sangue.graph
+
+/// Handles of one node, split by type.
+pub struct NodeHandles {
+    pub source: Vec<sangue.model.HandleBounds>
+    pub target: Vec<sangue.model.HandleBounds>
+}
+
+/// Options for recomputing node internals (absolute positions, z, handles).
+@derive(Copy) pub struct InternalsOptions {
+    pub node_origin: sangue.geo.Point = sangue.geo.Point {}
+    pub node_extent: Option<sangue.geo.Extent> = .None
+    pub elevate_nodes_on_select: bool = true
+    pub z_index_mode: sangue.model.ZIndexMode = .Basic
+}
+
+pub fn InternalsOptions.default() -> InternalsOptions { InternalsOptions {} }
+
+/// Bounds of a parent node, used for child extents.
+@derive(Copy) pub struct ParentBox {
+    pub position: sangue.geo.Point = sangue.geo.Point {}
+    pub dimensions: sangue.geo.Dimensions = sangue.geo.Dimensions {}
+}
+
+/// The result of moving a node to a new absolute position.
+@derive(Copy) pub struct CalculatedNodePosition {
+    pub position: sangue.geo.Point
+    pub position_absolute: sangue.geo.Point
+}
+
+/// The node and edge ids that make up a deletion.
+pub struct RemovalPlan {
+    pub node_ids: Vec<str>
+    pub edge_ids: Vec<str>
+}
+
+pub fn RemovalPlan.empty() -> RemovalPlan {
+    RemovalPlan { node_ids: [], edge_ids: [] }
+}
+
+pub fn find_node_index(nodes: [sangue.model.Node], id: str) -> Option<u64> {
+    for i in 0..nodes.len() {
+        if nodes[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find_edge_index(edges: [sangue.model.Edge], id: str) -> Option<u64> {
+    for i in 0..edges.len() {
+        if edges[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Node dimensions: measured size first, then declared size.
+pub fn node_dimensions(node: sangue.model.Node) -> sangue.geo.Dimensions {
+    sangue.geo.Dimensions {
+        width: node.measured_width ?? node.width
+        height: node.measured_height ?? node.height
+    }
+}
+
+pub fn node_has_dimensions(node: sangue.model.Node) -> bool {
+    let has_width = node.measured_width.is_some() || node.width > 0.0
+    let has_height = node.measured_height.is_some() || node.height > 0.0
+    has_width && has_height
+}
+
+/// The node's origin, falling back to the flow-wide origin.
+pub fn node_origin(node: sangue.model.Node, default_origin: sangue.geo.Point) -> sangue.geo.Point {
+    node.origin ?? default_origin
+}
+
+/// The node's top-left position after applying its origin.
+pub fn node_position_with_origin(node: sangue.model.Node, default_origin: sangue.geo.Point) -> sangue.geo.Point {
+    let dimensions = node_dimensions(node)
+    let origin = node_origin(node, default_origin)
+    sangue.geo.Point {
+        x: node.position.x - dimensions.width * origin.x
+        y: node.position.y - dimensions.height * origin.y
+    }
+}
+
+/// Absolute position, using computed internals when present.
+pub fn node_absolute_position(node: sangue.model.Node, default_origin: sangue.geo.Point) -> sangue.geo.Point {
+    if node.internals_valid {
+        node.position_absolute
+    } else {
+        node_position_with_origin(node, default_origin)
+    }
+}
+
+pub fn node_to_box(node: sangue.model.Node, default_origin: sangue.geo.Point) -> sangue.geo.Box {
+    let position = node_absolute_position(node, default_origin)
+    let dimensions = node_dimensions(node)
+    sangue.geo.Box {
+        x: position.x
+        y: position.y
+        x2: position.x + dimensions.width
+        y2: position.y + dimensions.height
+    }
+}
+
+pub fn node_to_rect(node: sangue.model.Node, default_origin: sangue.geo.Point) -> sangue.geo.Rect {
+    node_to_box(node, default_origin).to_rect()
+}
+
+pub fn is_internal_node(node: sangue.model.Node) -> bool { node.internals_valid }
+
+/// Synthesize the 6x6 default handle at a side, like xyflow's DefaultNode handles.
+priv fn default_handle(
+    node: sangue.model.Node,
+    handle_type: sangue.model.HandleType,
+    position: sangue.geo.Position,
+) -> sangue.model.HandleBounds {
+    let dimensions = node_dimensions(node)
+    let half = 3.0
+    let size = 6.0
+    let x_y = match position {
+        .Top => sangue.geo.Point { x: dimensions.width / 2.0 - half, y: -half }
+        .Right => sangue.geo.Point { x: dimensions.width - half, y: dimensions.height / 2.0 - half }
+        .Bottom => sangue.geo.Point { x: dimensions.width / 2.0 - half, y: dimensions.height - half }
+        .Left => sangue.geo.Point { x: -half, y: dimensions.height / 2.0 - half }
+    }
+    sangue.model.HandleBounds {
+        id: .None
+        node_id: node.id.clone()
+        x: x_y.x
+        y: x_y.y
+        position
+        handle_type
+        width: size
+        height: size
+    }
+}
+
+/// Handles of a node: declared handles when present, otherwise default source and target handles.
+pub fn parse_handles(node: sangue.model.Node) -> NodeHandles {
+    let source: Vec<sangue.model.HandleBounds> = []
+    let target: Vec<sangue.model.HandleBounds> = []
+
+    if node.handles.len() > 0 {
+        for i in 0..node.handles.len() {
+            let handle = node.handles[i]
+            let bounds = sangue.model.HandleBounds {
+                id: handle.id.clone()
+                node_id: node.id.clone()
+                x: handle.x
+                y: handle.y
+                position: handle.position
+                handle_type: handle.handle_type
+                width: handle.width
+                height: handle.height
+            }
+            match handle.handle_type {
+                .Source => source.push(bounds)
+                .Target => target.push(bounds)
+            }
+        }
+    } else {
+        source.push(default_handle(node, .Source, node.source_position))
+        target.push(default_handle(node, .Target, node.target_position))
+    }
+
+    NodeHandles { source, target }
+}
+
+/// Compute a handle's connection point relative to the node's absolute position.
+pub fn get_handle_position(
+    node: sangue.model.Node,
+    handle: sangue.model.HandleBounds,
+    center: bool,
+) -> sangue.geo.Point {
+    let x = handle.x + node.position_absolute.x
+    let y = handle.y + node.position_absolute.y
+    if center {
+        return sangue.geo.Point { x: x + handle.width / 2.0, y: y + handle.height / 2.0 }
+    }
+    match handle.position {
+        .Top => sangue.geo.Point { x: x + handle.width / 2.0, y }
+        .Right => sangue.geo.Point { x: x + handle.width, y: y + handle.height / 2.0 }
+        .Bottom => sangue.geo.Point { x: x + handle.width / 2.0, y: y + handle.height }
+        .Left => sangue.geo.Point { x, y: y + handle.height / 2.0 }
+    }
+}
+
+/// Connection point for a possibly missing handle, falling back to the node box.
+pub fn get_handle_position_or(
+    node: sangue.model.Node,
+    handle: Option<sangue.model.HandleBounds>,
+    fallback_position: sangue.geo.Position,
+    center: bool,
+) -> sangue.geo.Point {
+    match handle {
+        .Some(h) => get_handle_position(node, h, center)
+        .None => {
+            let dimensions = node_dimensions(node)
+            let x = node.position_absolute.x
+            let y = node.position_absolute.y
+            if center {
+                return sangue.geo.Point { x: x + dimensions.width / 2.0, y: y + dimensions.height / 2.0 }
+            }
+            match fallback_position {
+                .Top => sangue.geo.Point { x: x + dimensions.width / 2.0, y }
+                .Right => sangue.geo.Point { x: x + dimensions.width, y: y + dimensions.height / 2.0 }
+                .Bottom => sangue.geo.Point { x: x + dimensions.width / 2.0, y: y + dimensions.height }
+                .Left => sangue.geo.Point { x, y: y + dimensions.height / 2.0 }
+            }
+        }
+    }
+}
+
+pub fn is_node_initialized(node: sangue.model.Node) -> bool {
+    let has_handles = node.source_handles.len() > 0 || node.target_handles.len() > 0 || node.handles.len() > 0
+    has_handles && node_has_dimensions(node)
+}
+
+priv fn find_handle_in_bounds(
+    bounds: [sangue.model.HandleBounds],
+    handle_id: Option<str>,
+) -> Option<sangue.model.HandleBounds> {
+    if bounds.len() == 0 {
+        return .None
+    }
+    match handle_id {
+        .None => .Some(bounds[0].clone())
+        .Some(wanted) => {
+            for i in 0..bounds.len() {
+                if bounds[i].id is .Some(found) {
+                    if found == wanted {
+                        return .Some(bounds[i].clone())
+                    }
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// Look up a node handle by type, id (or the first one when id is None).
+pub fn find_handle(
+    nodes: [sangue.model.Node],
+    node_id: str,
+    handle_type: sangue.model.HandleType,
+    handle_id: Option<str>,
+    connection_mode: sangue.model.ConnectionMode,
+) -> Option<sangue.model.HandleBounds> {
+    let idx = find_node_index(nodes, node_id) ?? return .None
+    let node = nodes[idx]
+    match connection_mode {
+        .Strict => match handle_type {
+            .Source => find_handle_in_bounds(node.source_handles, handle_id)
+            .Target => find_handle_in_bounds(node.target_handles, handle_id)
+        }
+        .Loose => {
+            let first = find_handle_in_bounds(node.target_handles, handle_id)
+            if first is .Some(h) { return .Some(h) }
+            find_handle_in_bounds(node.source_handles, handle_id)
+        }
+    }
+}
+
+/// Absolute source and target handle points for an edge, or None when a handle cannot be resolved.
+pub fn get_edge_position(
+    edge_id: str,
+    source_node: sangue.model.Node,
+    source_handle: Option<str>,
+    target_node: sangue.model.Node,
+    target_handle: Option<str>,
+    connection_mode: sangue.model.ConnectionMode,
+) -> Option<sangue.edge_path.EdgePosition> {
+    if !is_node_initialized(source_node) || !is_node_initialized(target_node) {
+        return .None
+    }
+
+    let source = find_handle_in_bounds(source_node.source_handles, source_handle)
+    let target = match connection_mode {
+        .Strict => find_handle_in_bounds(target_node.target_handles, target_handle)
+        .Loose => {
+            let first = find_handle_in_bounds(target_node.target_handles, target_handle)
+            if first is .Some(h) { Option.Some(h) } else { find_handle_in_bounds(target_node.source_handles, target_handle) }
+        }
+    }
+
+    match (source, target) {
+        (.Some(src), .Some(dst)) => {
+            let source_pos = get_handle_position(source_node, src, false)
+            let target_pos = get_handle_position(target_node, dst, false)
+            .Some(sangue.edge_path.EdgePosition {
+                source_x: source_pos.x
+                source_y: source_pos.y
+                target_x: target_pos.x
+                target_y: target_pos.y
+                source_position: src.position
+                target_position: dst.position
+            })
+        }
+        _ => .None
+    }
+}
+
+/// Find the closest handle to a pointer while dragging a connection.
+pub fn get_closest_handle(
+    position: sangue.geo.Point,
+    connection_radius: f64,
+    nodes: [sangue.model.Node],
+    from_node_id: str,
+    from_type: sangue.model.HandleType,
+    from_handle_id: Option<str>,
+) -> Option<sangue.model.HandleBounds> {
+    let additional_distance = 250.0
+    let reach = connection_radius + additional_distance
+    let rect = sangue.geo.Rect {
+        x: position.x - reach
+        y: position.y - reach
+        width: reach * 2.0
+        height: reach * 2.0
+    }
+
+    let closest: Vec<sangue.model.HandleBounds> = []
+    let min_distance = std.f64.INFINITY
+
+    for node_idx in 0..nodes.len() {
+        let node = nodes[node_idx]
+        let node_rect = node_to_rect(node, sangue.geo.Point {})
+        if sangue.geo.overlapping_area(rect, node_rect) <= 0.0 {
+            continue
+        }
+
+        let handles: Vec<sangue.model.HandleBounds> = []
+        for i in 0..node.source_handles.len() { handles.push(node.source_handles[i].clone()) }
+        for i in 0..node.target_handles.len() { handles.push(node.target_handles[i].clone()) }
+
+        for handle_idx in 0..handles.len() {
+            let handle = handles[handle_idx].clone()
+            let same_handle = handle.node_id == from_node_id
+                && handle.handle_type == from_type
+                && same_optional_handle(handle.id, from_handle_id)
+            if same_handle {
+                continue
+            }
+
+            let center = get_handle_position(node, handle, true)
+            let dx = center.x - position.x
+            let dy = center.y - position.y
+            let distance = (dx * dx + dy * dy).sqrt()
+            if distance > connection_radius {
+                continue
+            }
+
+            if distance < min_distance {
+                let found = handle
+                found.x = center.x
+                found.y = center.y
+                closest = [found]
+                min_distance = distance
+            } else if distance == min_distance {
+                let found = handle
+                found.x = center.x
+                found.y = center.y
+                closest.push(found)
+            }
+        }
+    }
+
+    if closest.len() == 0 {
+        return .None
+    }
+    if closest.len() > 1 {
+        let opposite = from_type.opposite()
+        for i in 0..closest.len() {
+            if closest[i].handle_type == opposite {
+                return .Some(closest[i].clone())
+            }
+        }
+    }
+    .Some(closest[0].clone())
+}
+
+priv fn same_optional_handle(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(left) => match b {
+            .Some(right) => left == right
+            .None => false
+        }
+    }
+}
+
+priv fn handle_is_empty(h: Option<str>) -> bool {
+    match h {
+        .None => true
+        .Some(v) => v.is_empty()
+    }
+}
+
+priv fn handle_text_match(a: Option<str>, b: Option<str>) -> bool {
+    if handle_is_empty(a) && handle_is_empty(b) {
+        return true
+    }
+    match a {
+        .Some(left) => match b {
+            .Some(right) => left == right
+            .None => false
+        }
+        .None => false
+    }
+}
+
+/// Whether an edge with the same endpoints and handles already exists.
+pub fn connection_exists(edge: sangue.model.Edge, edges: [sangue.model.Edge]) -> bool {
+    for i in 0..edges.len() {
+        let existing = edges[i]
+        if existing.source == edge.source
+            && existing.target == edge.target
+            && handle_text_match(existing.source_handle, edge.source_handle)
+            && handle_text_match(existing.target_handle, edge.target_handle)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// xyflow's default edge id: `xy-edge__<source><sourceHandle>-<target><targetHandle>`.
+pub fn edge_id_for(
+    source: str,
+    target: str,
+    source_handle: Option<str>,
+    target_handle: Option<str>,
+) -> str {
+    let sh: str = match source_handle {
+        .Some(v) => v.clone()
+        .None => ""
+    }
+    let th: str = match target_handle {
+        .Some(v) => v.clone()
+        .None => ""
+    }
+    "xy-edge__${source}${sh}-${target}${th}"
+}
+
+pub fn connection_edge_id(connection: sangue.model.Connection) -> str {
+    edge_id_for(connection.source, connection.target, connection.source_handle, connection.target_handle)
+}
+
+pub fn edge_default_id(edge: sangue.model.Edge) -> str {
+    edge_id_for(edge.source, edge.target, edge.source_handle, edge.target_handle)
+}
+
+/// Add an edge when its endpoints exist and no duplicate connection exists.
+pub fn add_edge(
+    move edges: Vec<sangue.model.Edge>,
+    move edge: sangue.model.Edge,
+) -> Vec<sangue.model.Edge> {
+    if edge.source.is_empty() || edge.target.is_empty() {
+        return edges
+    }
+    if connection_exists(edge, edges) {
+        return edges
+    }
+    edges.push(edge)
+    edges
+}
+
+/// Upgrade a connection to an edge with a generated id, when it is not a duplicate.
+pub fn add_connection(
+    move edges: Vec<sangue.model.Edge>,
+    connection: sangue.model.Connection,
+) -> Vec<sangue.model.Edge> {
+    let id = connection_edge_id(connection)
+    let edge = sangue.model.Edge {
+        id
+        source: connection.source.clone()
+        target: connection.target.clone()
+        source_handle: connection.source_handle.clone()
+        target_handle: connection.target_handle.clone()
+    }
+    add_edge(move edges, move edge)
+}
+
+/// Replace an existing edge's endpoints, keeping its visual options.
+pub fn reconnect_edge(
+    move edges: Vec<sangue.model.Edge>,
+    old_edge_id: str,
+    connection: sangue.model.Connection,
+    should_replace_id: bool,
+) -> Vec<sangue.model.Edge> {
+    if connection.source.is_empty() || connection.target.is_empty() {
+        return edges
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0..edges.len() {
+        if edges[i].id == old_edge_id {
+            found_idx = .Some(i)
+        }
+    }
+    if found_idx is .None {
+        return edges
+    }
+    let idx = found_idx ?? 0
+
+    let updated = edges[idx].clone()
+    if should_replace_id {
+        updated.id = connection_edge_id(connection)
+    }
+    updated.source = connection.source.clone()
+    updated.target = connection.target.clone()
+    updated.source_handle = connection.source_handle.clone()
+    updated.target_handle = connection.target_handle.clone()
+
+    let result: Vec<sangue.model.Edge> = []
+    for i in 0..edges.len() {
+        if i != idx {
+            result.push(edges[i].clone())
+        }
+    }
+    result.push(updated)
+    result
+}
+
+/// Nodes that are the source of an edge ending at the given node.
+pub fn get_incomers(node_id: str, nodes: [sangue.model.Node], edges: [sangue.model.Edge]) -> Vec<str> {
+    let result: Vec<str> = []
+    if node_id.is_empty() {
+        return result
+    }
+    for i in 0..edges.len() {
+        if edges[i].target == node_id {
+            for j in 0..nodes.len() {
+                if nodes[j].id == edges[i].source && !contains_str(result, nodes[j].id) {
+                    result.push(nodes[j].id.clone())
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Nodes that are the target of an edge starting at the given node.
+pub fn get_outgoers(node_id: str, nodes: [sangue.model.Node], edges: [sangue.model.Edge]) -> Vec<str> {
+    let result: Vec<str> = []
+    if node_id.is_empty() {
+        return result
+    }
+    for i in 0..edges.len() {
+        if edges[i].source == node_id {
+            for j in 0..nodes.len() {
+                if nodes[j].id == edges[i].target && !contains_str(result, nodes[j].id) {
+                    result.push(nodes[j].id.clone())
+                }
+            }
+        }
+    }
+    result
+}
+
+priv fn contains_str(items: [str], value: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == value {
+            return true
+        }
+    }
+    false
+}
+
+/// Edges connected to any of the given nodes.
+pub fn get_connected_edges(
+    node_ids: [str],
+    edges: [sangue.model.Edge],
+) -> Vec<str> {
+    let result: Vec<str> = []
+    for i in 0..edges.len() {
+        if contains_str(node_ids, edges[i].source) || contains_str(node_ids, edges[i].target) {
+            result.push(edges[i].id.clone())
+        }
+    }
+    result
+}
+
+/// Bounding box of all given nodes.
+pub fn get_nodes_bounds(nodes: [sangue.model.Node], node_origin: sangue.geo.Point) -> sangue.geo.Rect {
+    if nodes.len() == 0 {
+        return sangue.geo.Rect {}
+    }
+    let box = sangue.geo.Box {
+        x: std.f64.INFINITY
+        y: std.f64.INFINITY
+        x2: std.f64.NEG_INFINITY
+        y2: std.f64.NEG_INFINITY
+    }
+    for i in 0..nodes.len() {
+        box = sangue.geo.bounds_of_boxes(box, node_to_box(nodes[i], node_origin))
+    }
+    box.to_rect()
+}
+
+/// Bounding box of all non-hidden nodes (or all nodes with dimensions when including hidden ones).
+pub fn get_internal_nodes_bounds(nodes: [sangue.model.Node], include_hidden: bool) -> sangue.geo.Rect {
+    let has_any = false
+    let box = sangue.geo.Box {
+        x: std.f64.INFINITY
+        y: std.f64.INFINITY
+        x2: std.f64.NEG_INFINITY
+        y2: std.f64.NEG_INFINITY
+    }
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if !include_hidden && node.hidden {
+            continue
+        }
+        box = sangue.geo.bounds_of_boxes(box, node_to_box(node, sangue.geo.Point {}))
+        has_any = true
+    }
+    if has_any { box.to_rect() } else { sangue.geo.Rect {} }
+}
+
+/// Viewport that fits the nodes, mirroring xyflow's fitViewport/fitView.
+pub fn fit_view_viewport(
+    nodes: [sangue.model.Node],
+    width: f64,
+    height: f64,
+    min_zoom: f64,
+    max_zoom: f64,
+    padding: sangue.geo.Padding,
+    include_hidden: bool,
+    only_ids: [str],
+) -> Option<sangue.geo.Viewport> {
+    let has_any = false
+    let box = sangue.geo.Box {
+        x: std.f64.INFINITY
+        y: std.f64.INFINITY
+        x2: std.f64.NEG_INFINITY
+        y2: std.f64.NEG_INFINITY
+    }
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let dimensions = node_dimensions(node)
+        let fits = if include_hidden {
+            dimensions.width > 0.0 && dimensions.height > 0.0
+        } else {
+            dimensions.width > 0.0 && dimensions.height > 0.0 && !node.hidden
+        }
+        if !fits {
+            continue
+        }
+        if only_ids.len() > 0 && !contains_str(only_ids, node.id) {
+            continue
+        }
+        box = sangue.geo.bounds_of_boxes(box, node_to_box(node, sangue.geo.Point {}))
+        has_any = true
+    }
+    if !has_any {
+        return .None
+    }
+    .Some(sangue.geo.get_viewport_for_bounds(box.to_rect(), width, height, min_zoom, max_zoom, padding))
+}
+
+/// Ids of nodes inside a screen rectangle, in flow coordinates.
+pub fn get_nodes_inside_ids(
+    nodes: [sangue.model.Node],
+    rect: sangue.geo.Rect,
+    transform: sangue.geo.Viewport,
+    partially: bool,
+    exclude_non_selectable: bool,
+) -> Vec<str> {
+    let pane_x = (rect.x - transform.x) / transform.zoom
+    let pane_y = (rect.y - transform.y) / transform.zoom
+    let pane_width = rect.width / transform.zoom
+    let pane_height = rect.height / transform.zoom
+
+    let result: Vec<str> = []
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if (exclude_non_selectable && !node.selectable) || node.hidden {
+            continue
+        }
+        let dimensions = node_dimensions(node)
+        let position = node_absolute_position(node, sangue.geo.Point {})
+        let overlapping = sangue.geo.get_rects_overlapping_area(
+            pane_x, pane_y, pane_width, pane_height,
+            position.x, position.y, dimensions.width, dimensions.height,
+        )
+        let area = dimensions.width * dimensions.height
+        let partially_visible = partially && overlapping > 0.0
+        let force_initial_render = node.source_handles.len() == 0 && node.target_handles.len() == 0
+        let visible = force_initial_render || partially_visible || overlapping >= area
+        if visible || node.dragging {
+            result.push(node.id.clone())
+        }
+    }
+    result
+}
+
+/// Movement extent for a node, including parent-relative bounds.
+pub fn get_node_extent(
+    node: sangue.model.Node,
+    parent: Option<ParentBox>,
+    node_extent: sangue.geo.Extent,
+) -> sangue.geo.Extent {
+    match node.extent {
+        .Parent => {
+            if node.expand_parent {
+                return sangue.geo.Extent.infinite()
+            }
+            match parent {
+                .Some(p) => {
+                    if p.dimensions.width != 0.0 && p.dimensions.height != 0.0 {
+                        sangue.geo.Extent {
+                            min: p.position
+                            max: sangue.geo.Point {
+                                x: p.position.x + p.dimensions.width
+                                y: p.position.y + p.dimensions.height
+                            }
+                        }
+                    } else {
+                        sangue.geo.Extent.infinite()
+                    }
+                }
+                .None => sangue.geo.Extent.infinite()
+            }
+        }
+        .Bounds(extent) => match parent {
+            .Some(p) => sangue.geo.Extent.translate(extent, p.position.x, p.position.y)
+            .None => extent
+        }
+        .Unbounded => node_extent
+    }
+}
+
+pub fn parent_box_of(nodes: [sangue.model.Node], node: sangue.model.Node) -> Option<ParentBox> {
+    match node.parent_id {
+        .Some(parent_id) => {
+            let idx = find_node_index(nodes, parent_id)
+            match idx {
+                .Some(i) => .Some(ParentBox {
+                    position: nodes[i].position_absolute
+                    dimensions: node_dimensions(nodes[i])
+                })
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Calculate the stored position and absolute position for a node moved to `next_position`.
+pub fn calculate_node_position(
+    node_id: str,
+    next_position: sangue.geo.Point,
+    nodes: [sangue.model.Node],
+    node_origin: sangue.geo.Point,
+    node_extent: sangue.geo.Extent,
+) -> Option<CalculatedNodePosition> {
+    let idx = find_node_index(nodes, node_id) ?? return .None
+    let node = nodes[idx]
+    let parent = parent_box_of(nodes, node)
+    let parent_position = match parent {
+        .Some(p) => p.position
+        .None => sangue.geo.Point {}
+    }
+    let origin = node.origin ?? node_origin
+    let extent = get_node_extent(node, parent, node_extent)
+    let dimensions = node_dimensions(node)
+    let position_absolute = sangue.geo.clamp_position(next_position, extent, dimensions)
+
+    .Some(CalculatedNodePosition {
+        position: sangue.geo.Point {
+            x: position_absolute.x - parent_position.x + dimensions.width * origin.x
+            y: position_absolute.y - parent_position.y + dimensions.height * origin.y
+        }
+        position_absolute
+    })
+}
+
+priv fn parent_index_map(nodes: [sangue.model.Node]) -> Vec<Option<u64>> {
+    let result: Vec<Option<u64>> = []
+    for i in 0..nodes.len() {
+        let parent_idx: Option<u64> = .None
+        if nodes[i].parent_id is .Some(parent_id) {
+            for j in 0..nodes.len() {
+                if nodes[j].id == parent_id {
+                    parent_idx = .Some(j)
+                }
+            }
+        }
+        result.push(parent_idx)
+    }
+    result
+}
+
+priv fn base_z(node: sangue.model.Node, options: InternalsOptions) -> i64 {
+    if options.z_index_mode == .Manual {
+        return node.z_index
+    }
+    node.z_index + (if options.elevate_nodes_on_select && node.selected { 1000 } else { 0 })
+}
+
+/// Recompute absolute positions, z-indexes, parent flags and handles for all nodes.
+pub fn update_internals(mut nodes: [sangue.model.Node], options: InternalsOptions) {
+    let n = nodes.len()
+    if n == 0 {
+        return
+    }
+    let default_origin = options.node_origin
+    let extent = options.node_extent ?? sangue.geo.Extent.infinite()
+    let parent_indices = parent_index_map(nodes)
+
+    // Fresh handles and parent flags.
+    for i in 0..n {
+        let handles = parse_handles(nodes[i])
+        nodes[i].source_handles = handles.source
+        nodes[i].target_handles = handles.target
+        nodes[i].is_parent = false
+    }
+    for i in 0..n {
+        let parent_idx = parent_indices[i]
+        if parent_idx is .Some(p) {
+            nodes[p].is_parent = true
+        }
+    }
+
+    let absolute: Vec<sangue.geo.Point> = []
+    let z_values: Vec<i64> = []
+    let resolved: Vec<bool> = []
+    for i in 0..n {
+        absolute.push(nodes[i].position)
+        z_values.push(base_z(nodes[i], options))
+        resolved.push(false)
+    }
+
+    // Auto mode layers roots that are parents after earlier ones.
+    if options.z_index_mode == .Auto {
+        let root_order: i64 = 0
+        for i in 0..n {
+            if parent_indices[i] is .None && nodes[i].is_parent {
+                root_order += 1
+                z_values[i] = z_values[i] + root_order * 10
+            }
+        }
+    }
+
+    // Roots first.
+    for i in 0..n {
+        if parent_indices[i] is .None {
+            let node = nodes[i]
+            let dimensions = node_dimensions(node)
+            let position_with_origin = node_position_with_origin(node, default_origin)
+            let root_extent = match node.extent {
+                .Bounds(bounds) => bounds
+                .Unbounded => extent
+                .Parent => extent
+            }
+            absolute[i] = sangue.geo.clamp_position(position_with_origin, root_extent, dimensions)
+            resolved[i] = true
+        }
+    }
+
+    // Children, in parent-before-child passes.
+    for _ in 0..n {
+        for i in 0..n {
+            if resolved[i] {
+                continue
+            }
+            let parent_idx = parent_indices[i]
+            if parent_idx is .None {
+                continue
+            }
+            let p = parent_idx ?? 0
+            if !resolved[p] {
+                continue
+            }
+            let node = nodes[i]
+            let parent = nodes[p]
+            let dimensions = node_dimensions(node)
+            let parent_position = absolute[p]
+            let parent_dimensions = node_dimensions(parent)
+            let position_with_origin = node_position_with_origin(node, default_origin)
+            let clamped = match node.extent {
+                .Bounds(bounds) => sangue.geo.clamp_position(position_with_origin, bounds, dimensions)
+                _ => position_with_origin
+            }
+            let candidate = sangue.geo.clamp_position(
+                sangue.geo.Point {
+                    x: parent_position.x + clamped.x
+                    y: parent_position.y + clamped.y
+                },
+                extent,
+                dimensions,
+            )
+            if node.extent is .Parent {
+                candidate = sangue.geo.clamp_position_to_parent(candidate, dimensions, parent_position, parent_dimensions)
+            }
+            absolute[i] = candidate
+            let child_z = base_z(node, options)
+            let parent_z = z_values[p]
+            z_values[i] = if parent_z >= child_z { parent_z + 1 } else { child_z }
+            resolved[i] = true
+        }
+    }
+
+    // Unresolved nodes (missing parent or a cycle) fall back to root positioning.
+    for i in 0..n {
+        if !resolved[i] {
+            let node = nodes[i]
+            let dimensions = node_dimensions(node)
+            let position_with_origin = node_position_with_origin(node, default_origin)
+            let root_extent = match node.extent {
+                .Bounds(bounds) => bounds
+                .Unbounded => extent
+                .Parent => extent
+            }
+            absolute[i] = sangue.geo.clamp_position(position_with_origin, root_extent, dimensions)
+        }
+    }
+
+    for i in 0..n {
+        nodes[i].position_absolute = absolute[i]
+        nodes[i].z = z_values[i]
+        nodes[i].internals_valid = true
+    }
+}
+
+/// Remove nodes (and their descendants) and connected edges, respecting deletable flags.
+pub fn get_elements_to_remove(
+    nodes: [sangue.model.Node],
+    edges: [sangue.model.Edge],
+    nodes_to_remove: [str],
+    edges_to_remove: [str],
+) -> RemovalPlan {
+    let selected_nodes: Vec<str> = []
+    for i in 0..nodes_to_remove.len() {
+        if !contains_str(selected_nodes, nodes_to_remove[i]) {
+            selected_nodes.push(nodes_to_remove[i].clone())
+        }
+    }
+
+    // Direct matches that are deletable.
+    let matching_nodes: Vec<str> = []
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if !node.deletable {
+            continue
+        }
+        if contains_str(selected_nodes, node.id) && !contains_str(matching_nodes, node.id) {
+            matching_nodes.push(node.id.clone())
+        }
+    }
+
+    // Children of matching nodes, breadth first; undeletable nodes stop the branch.
+    let queue_idx: u64 = 0
+    while queue_idx < matching_nodes.len() {
+        let parent_id = matching_nodes[queue_idx].clone()
+        queue_idx += 1
+        for i in 0..nodes.len() {
+            let child = nodes[i]
+            if !child.deletable {
+                continue
+            }
+            if child.parent_id is .Some(pid) {
+                if pid == parent_id && !contains_str(matching_nodes, child.id) {
+                    matching_nodes.push(child.id.clone())
+                }
+            }
+        }
+    }
+
+    let matching_edges: Vec<str> = []
+    for i in 0..edges.len() {
+        let edge = edges[i]
+        if !edge.deletable {
+            continue
+        }
+        if contains_str(matching_nodes, edge.source) || contains_str(matching_nodes, edge.target) {
+            if !contains_str(matching_edges, edge.id) {
+                matching_edges.push(edge.id.clone())
+            }
+        }
+    }
+    for i in 0..edges.len() {
+        let edge = edges[i]
+        if !edge.deletable {
+            continue
+        }
+        if contains_str(edges_to_remove, edge.id) && !contains_str(matching_edges, edge.id) {
+            matching_edges.push(edge.id.clone())
+        }
+    }
+
+    // Preserve the original node and edge order in the results.
+    let ordered_nodes: Vec<str> = []
+    for i in 0..nodes.len() {
+        if contains_str(matching_nodes, nodes[i].id) {
+            ordered_nodes.push(nodes[i].id.clone())
+        }
+    }
+    RemovalPlan { node_ids: ordered_nodes, edge_ids: matching_edges }
+}
+
+/// z-index for an edge, taking selected and parent nodes into account.
+pub fn get_elevated_edge_z_index(
+    source_node: sangue.model.Node,
+    target_node: sangue.model.Node,
+    selected: bool,
+    z_index: i64,
+    elevate_on_select: bool,
+    z_index_mode: sangue.model.ZIndexMode,
+) -> i64 {
+    if z_index_mode == .Manual {
+        return z_index
+    }
+    let edge_z = if elevate_on_select && selected { z_index + 1000 } else { z_index }
+    let source_relevant = source_node.parent_id.is_some() || (elevate_on_select && source_node.selected)
+    let target_relevant = target_node.parent_id.is_some() || (elevate_on_select && target_node.selected)
+    let source_z = if source_relevant { source_node.z } else { 0 }
+    let target_z = if target_relevant { target_node.z } else { 0 }
+    edge_z + std.num.max(source_z, target_z)
+}
+
+/// Whether an edge's bounding box overlaps the visible viewport.
+pub fn is_edge_visible(
+    source_node: sangue.model.Node,
+    target_node: sangue.model.Node,
+    width: f64,
+    height: f64,
+    transform: sangue.geo.Viewport,
+) -> bool {
+    let edge_box = sangue.geo.bounds_of_boxes(
+        node_to_box(source_node, sangue.geo.Point {}),
+        node_to_box(target_node, sangue.geo.Point {}),
+    )
+    if edge_box.x == edge_box.x2 {
+        edge_box.x2 += 1.0
+    }
+    if edge_box.y == edge_box.y2 {
+        edge_box.y2 += 1.0
+    }
+    let view_rect = sangue.geo.Rect {
+        x: -transform.x / transform.zoom
+        y: -transform.y / transform.zoom
+        width: width / transform.zoom
+        height: height / transform.zoom
+    }
+    sangue.geo.overlapping_area(view_rect, edge_box.to_rect()) > 0.0
+}

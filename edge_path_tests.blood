@@ -1,0 +1,138 @@
+namespace sangue.edge_path
+
+test "straight path" {
+    let e = straight_path(source_x: 0.0, source_y: 20.0, target_x: 150.0, target_y: 100.0)
+    assert e.path == "M 0.0,20.0L 150.0,100.0"
+    assert e.label_x == 75.0
+    assert e.label_y == 60.0
+    assert e.offset_x == 75.0
+    assert e.offset_y == 40.0
+}
+
+test "bezier horizontal right to left" {
+    let e = bezier_path(
+        source_x: 0.0,
+        source_y: 0.0,
+        source_position: .Right,
+        target_x: 100.0,
+        target_y: 0.0,
+        target_position: .Left,
+    )
+    assert e.path == "M0.0,0.0 C50.0,0.0 50.0,0.0 100.0,0.0"
+    assert e.label_x == 50.0
+    assert e.label_y == 0.0
+    assert e.offset_x == 50.0
+    assert e.offset_y == 0.0
+}
+
+test "bezier default bottom to top" {
+    let e = bezier_path(source_x: 0.0, source_y: 0.0, target_x: 100.0, target_y: 100.0)
+    assert e.path == "M0.0,0.0 C0.0,50.0 100.0,50.0 100.0,100.0"
+    assert e.label_x == 50.0
+    assert e.label_y == 50.0
+}
+
+test "bezier backward handles use curvature" {
+    let e = bezier_path(
+        source_x: 100.0,
+        source_y: 0.0,
+        source_position: .Right,
+        target_x: 0.0,
+        target_y: 0.0,
+        target_position: .Left,
+        curvature: 0.25,
+    )
+    // control offset = 0.25 * 25 * sqrt(100) = 62.5
+    assert e.path == "M100.0,0.0 C162.5,0.0 -62.5,0.0 0.0,0.0"
+    assert e.label_x == 50.0
+    assert e.offset_x == 50.0
+}
+
+test "simple bezier" {
+    let e = simple_bezier_path(
+        source_x: 0.0,
+        source_y: 0.0,
+        source_position: .Right,
+        target_x: 100.0,
+        target_y: 40.0,
+        target_position: .Left,
+    )
+    assert e.path == "M0.0,0.0 C50.0,0.0 50.0,40.0 100.0,40.0"
+    assert e.label_x == 50.0
+    assert e.label_y == 20.0
+}
+
+test "smooth step straight line collapses redundant points" {
+    let e = smooth_step_path(
+        source_x: 0.0,
+        source_y: 0.0,
+        source_position: .Right,
+        target_x: 100.0,
+        target_y: 0.0,
+        target_position: .Left,
+    )
+    assert e.path == "M0.0 0.0L100.0 0.0"
+    assert e.label_x == 50.0
+    assert e.label_y == 0.0
+}
+
+test "smooth step with one corner pair" {
+    let e = smooth_step_path(
+        source_x: 0.0,
+        source_y: 0.0,
+        source_position: .Bottom,
+        target_x: 100.0,
+        target_y: 100.0,
+        target_position: .Top,
+    )
+    assert e.path == "M0.0 0.0L 0.0,45.0Q 0.0,50.0 5.0,50.0L 95.0,50.0Q 100.0,50.0 100.0,55.0L100.0 100.0"
+    assert e.label_x == 50.0
+    assert e.label_y == 50.0
+}
+
+test "step edge has square corners" {
+    let e = step_path(
+        source_x: 0.0,
+        source_y: 0.0,
+        source_position: .Bottom,
+        target_x: 100.0,
+        target_y: 100.0,
+        target_position: .Top,
+    )
+    assert e.path == "M0.0 0.0L 0.0,50.0Q 0.0,50.0 0.0,50.0L 100.0,50.0Q 100.0,50.0 100.0,50.0L100.0 100.0"
+}
+
+test "edge style dispatch" {
+    let pos = EdgePosition {
+        source_x: 0.0
+        source_y: 0.0
+        target_x: 10.0
+        target_y: 20.0
+        source_position: .Bottom
+        target_position: .Top
+    }
+    let opts = PathOptions.default()
+    let straight = edge_path_for(.Straight, pos, opts)
+    assert straight.path == "M 0.0,0.0L 10.0,20.0"
+    let bezier = edge_path_for(.Bezier, pos, opts)
+    assert bezier.label_x == 5.0
+    assert bezier.label_y == 10.0
+    let step = edge_path_for(.Step, pos, opts)
+    assert step.path.starts_with("M0.0 0.0")
+}
+
+test "step position shifts the bend" {
+    let e = smooth_step_path(
+        source_x: 0.0,
+        source_y: 0.0,
+        source_position: .Right,
+        target_x: 100.0,
+        target_y: 100.0,
+        target_position: .Left,
+        step_position: 0.25,
+    )
+    // corner x = 20 + (80 - 20) * 0.25 = 35
+    assert e.path == "M0.0 0.0L 30.0,0.0Q 35.0,0.0 35.0,5.0L 35.0,95.0Q 35.0,100.0 40.0,100.0L100.0 100.0"
+    assert e.label_x == 35.0
+    assert e.label_y == 50.0
+}

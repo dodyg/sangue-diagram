@@ -1,0 +1,520 @@
+namespace sangue.edge_path
+
+/// An edge path, its label anchor and the source-to-label offsets.
+pub struct EdgePath {
+    pub path: str
+    pub label_x: f64
+    pub label_y: f64
+    pub offset_x: f64
+    pub offset_y: f64
+}
+
+pub fn EdgePath.new(move path: str, label_x: f64, label_y: f64, offset_x: f64, offset_y: f64) -> EdgePath {
+    EdgePath { path, label_x, label_y, offset_x, offset_y }
+}
+
+/// Absolute handle positions and the sides the edge leaves and enters.
+@derive(Copy) pub struct EdgePosition {
+    pub source_x: f64 = 0.0
+    pub source_y: f64 = 0.0
+    pub target_x: f64 = 0.0
+    pub target_y: f64 = 0.0
+    pub source_position: sangue.geo.Position = .Bottom
+    pub target_position: sangue.geo.Position = .Top
+}
+
+/// The middle of an edge, matching xyflow's edge center result.
+@derive(Copy) pub struct EdgeCenter {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub offset_x: f64 = 0.0
+    pub offset_y: f64 = 0.0
+}
+
+/// Built-in edge renderers.
+@derive(Copy, Eq) pub enum EdgeStyle { Bezier, Straight, Step, SmoothStep, SimpleBezier }
+
+/// Options shared by the built-in edge paths.
+@derive(Copy) pub struct PathOptions {
+    pub curvature: f64 = 0.25
+    pub offset: f64 = 20.0
+    pub border_radius: f64 = 5.0
+    pub step_position: f64 = 0.5
+}
+
+pub fn PathOptions.default() -> PathOptions { PathOptions {} }
+
+/// Center of the straight line between two points.
+pub fn edge_center(source_x: f64, source_y: f64, target_x: f64, target_y: f64) -> EdgeCenter {
+    let x_offset = (target_x - source_x).abs() / 2.0
+    let center_x = if target_x < source_x { target_x + x_offset } else { target_x - x_offset }
+    let y_offset = (target_y - source_y).abs() / 2.0
+    let center_y = if target_y < source_y { target_y + y_offset } else { target_y - y_offset }
+    EdgeCenter { x: center_x, y: center_y, offset_x: x_offset, offset_y: y_offset }
+}
+
+@derive(Copy) pub struct BezierParams {
+    pub source_x: f64 = 0.0
+    pub source_y: f64 = 0.0
+    pub source_position: sangue.geo.Position = .Bottom
+    pub target_x: f64 = 0.0
+    pub target_y: f64 = 0.0
+    pub target_position: sangue.geo.Position = .Top
+    pub curvature: f64 = 0.25
+}
+
+@derive(Copy) pub struct BezierCenterParams {
+    pub source_x: f64 = 0.0
+    pub source_y: f64 = 0.0
+    pub target_x: f64 = 0.0
+    pub target_y: f64 = 0.0
+    pub source_control_x: f64 = 0.0
+    pub source_control_y: f64 = 0.0
+    pub target_control_x: f64 = 0.0
+    pub target_control_y: f64 = 0.0
+}
+
+/// Cubic bezier midpoint at t=0.5 (the point xyflow uses for labels).
+pub fn bezier_edge_center(params: BezierCenterParams) -> EdgeCenter {
+    let center_x = params.source_x * 0.125 + params.source_control_x * 0.375
+        + params.target_control_x * 0.375 + params.target_x * 0.125
+    let center_y = params.source_y * 0.125 + params.source_control_y * 0.375
+        + params.target_control_y * 0.375 + params.target_y * 0.125
+    EdgeCenter {
+        x: center_x
+        y: center_y
+        offset_x: (center_x - params.source_x).abs()
+        offset_y: (center_y - params.source_y).abs()
+    }
+}
+
+@derive(Copy) priv struct ControlParams {
+    pos: sangue.geo.Position
+    x1: f64
+    y1: f64
+    x2: f64
+    y2: f64
+    curvature: f64
+}
+
+priv fn calculate_control_offset(distance: f64, curvature: f64) -> f64 {
+    if distance >= 0.0 {
+        0.5 * distance
+    } else {
+        curvature * 25.0 * (-distance).sqrt()
+    }
+}
+
+priv fn control_with_curvature(params: ControlParams) -> sangue.geo.Point {
+    match params.pos {
+        .Left => sangue.geo.Point { x: params.x1 - calculate_control_offset(params.x1 - params.x2, params.curvature), y: params.y1 }
+        .Right => sangue.geo.Point { x: params.x1 + calculate_control_offset(params.x2 - params.x1, params.curvature), y: params.y1 }
+        .Top => sangue.geo.Point { x: params.x1, y: params.y1 - calculate_control_offset(params.y1 - params.y2, params.curvature) }
+        .Bottom => sangue.geo.Point { x: params.x1, y: params.y1 + calculate_control_offset(params.y2 - params.y1, params.curvature) }
+    }
+}
+
+/// The bezier edge path from xyflow, including label position and offsets.
+pub fn bezier_path(params: BezierParams) -> EdgePath {
+    let source_control = control_with_curvature(ControlParams {
+        pos: params.source_position
+        x1: params.source_x
+        y1: params.source_y
+        x2: params.target_x
+        y2: params.target_y
+        curvature: params.curvature
+    })
+    let target_control = control_with_curvature(ControlParams {
+        pos: params.target_position
+        x1: params.target_x
+        y1: params.target_y
+        x2: params.source_x
+        y2: params.source_y
+        curvature: params.curvature
+    })
+    let center = bezier_edge_center(BezierCenterParams {
+        source_x: params.source_x
+        source_y: params.source_y
+        target_x: params.target_x
+        target_y: params.target_y
+        source_control_x: source_control.x
+        source_control_y: source_control.y
+        target_control_x: target_control.x
+        target_control_y: target_control.y
+    })
+    let path = "M${params.source_x},${params.source_y} C${source_control.x},${source_control.y} ${target_control.x},${target_control.y} ${params.target_x},${params.target_y}"
+    EdgePath { path, label_x: center.x, label_y: center.y, offset_x: center.offset_x, offset_y: center.offset_y }
+}
+
+@derive(Copy) pub struct StraightParams {
+    pub source_x: f64 = 0.0
+    pub source_y: f64 = 0.0
+    pub target_x: f64 = 0.0
+    pub target_y: f64 = 0.0
+}
+
+pub fn straight_path(params: StraightParams) -> EdgePath {
+    let center = edge_center(params.source_x, params.source_y, params.target_x, params.target_y)
+    let path = "M ${params.source_x},${params.source_y}L ${params.target_x},${params.target_y}"
+    EdgePath { path, label_x: center.x, label_y: center.y, offset_x: center.offset_x, offset_y: center.offset_y }
+}
+
+@derive(Copy) pub struct SimpleBezierParams {
+    pub source_x: f64 = 0.0
+    pub source_y: f64 = 0.0
+    pub source_position: sangue.geo.Position = .Bottom
+    pub target_x: f64 = 0.0
+    pub target_y: f64 = 0.0
+    pub target_position: sangue.geo.Position = .Top
+}
+
+priv fn simple_control(pos: sangue.geo.Position, x1: f64, y1: f64, x2: f64, y2: f64) -> sangue.geo.Point {
+    if pos == .Left || pos == .Right {
+        sangue.geo.Point { x: 0.5 * (x1 + x2), y: y1 }
+    } else {
+        sangue.geo.Point { x: x1, y: 0.5 * (y1 + y2) }
+    }
+}
+
+/// A bezier path with a single midpoint control per side (xyflow's simplebezier).
+pub fn simple_bezier_path(params: SimpleBezierParams) -> EdgePath {
+    let source_control = simple_control(params.source_position, params.source_x, params.source_y, params.target_x, params.target_y)
+    let target_control = simple_control(params.target_position, params.target_x, params.target_y, params.source_x, params.source_y)
+    let center = bezier_edge_center(BezierCenterParams {
+        source_x: params.source_x
+        source_y: params.source_y
+        target_x: params.target_x
+        target_y: params.target_y
+        source_control_x: source_control.x
+        source_control_y: source_control.y
+        target_control_x: target_control.x
+        target_control_y: target_control.y
+    })
+    let path = "M${params.source_x},${params.source_y} C${source_control.x},${source_control.y} ${target_control.x},${target_control.y} ${params.target_x},${params.target_y}"
+    EdgePath { path, label_x: center.x, label_y: center.y, offset_x: center.offset_x, offset_y: center.offset_y }
+}
+
+@derive(Copy) pub struct SmoothStepParams {
+    pub source_x: f64 = 0.0
+    pub source_y: f64 = 0.0
+    pub source_position: sangue.geo.Position = .Bottom
+    pub target_x: f64 = 0.0
+    pub target_y: f64 = 0.0
+    pub target_position: sangue.geo.Position = .Top
+    pub border_radius: f64 = 5.0
+    pub center_x: Option<f64> = .None
+    pub center_y: Option<f64> = .None
+    pub offset: f64 = 20.0
+    pub step_position: f64 = 0.5
+}
+
+@derive(Copy) pub struct StepParams {
+    pub source_x: f64 = 0.0
+    pub source_y: f64 = 0.0
+    pub source_position: sangue.geo.Position = .Bottom
+    pub target_x: f64 = 0.0
+    pub target_y: f64 = 0.0
+    pub target_position: sangue.geo.Position = .Top
+    pub offset: f64 = 20.0
+}
+
+priv fn handle_direction(pos: sangue.geo.Position) -> sangue.geo.Point {
+    match pos {
+        .Left => sangue.geo.Point { x: -1.0, y: 0.0 }
+        .Right => sangue.geo.Point { x: 1.0, y: 0.0 }
+        .Top => sangue.geo.Point { x: 0.0, y: -1.0 }
+        .Bottom => sangue.geo.Point { x: 0.0, y: 1.0 }
+    }
+}
+
+priv fn step_direction(source: sangue.geo.Point, source_pos: sangue.geo.Position, target: sangue.geo.Point) -> sangue.geo.Point {
+    if source_pos == .Left || source_pos == .Right {
+        if source.x < target.x { sangue.geo.Point { x: 1.0, y: 0.0 } } else { sangue.geo.Point { x: -1.0, y: 0.0 } }
+    } else {
+        if source.y < target.y { sangue.geo.Point { x: 0.0, y: 1.0 } } else { sangue.geo.Point { x: 0.0, y: -1.0 } }
+    }
+}
+
+priv fn axis_value(p: sangue.geo.Point, horizontal: bool) -> f64 { if horizontal { p.x } else { p.y } }
+
+priv fn set_axis(p: sangue.geo.Point, horizontal: bool, value: f64) -> sangue.geo.Point {
+    if horizontal { sangue.geo.Point { x: value, y: p.y } } else { sangue.geo.Point { x: p.x, y: value } }
+}
+
+priv fn point_is_between(a: sangue.geo.Point, b: sangue.geo.Point, c: sangue.geo.Point) -> bool {
+    (a.x == b.x && b.x == c.x && (b.y - a.y) * (c.y - b.y) >= 0.0)
+        || (a.y == b.y && b.y == c.y && (b.x - a.x) * (c.x - b.x) >= 0.0)
+}
+
+priv struct SmoothPoints {
+    points: Vec<sangue.geo.Point>
+    center_x: f64
+    center_y: f64
+    default_offset_x: f64
+    default_offset_y: f64
+}
+
+priv fn smooth_step_points(
+    source: sangue.geo.Point,
+    source_position: sangue.geo.Position,
+    target: sangue.geo.Point,
+    target_position: sangue.geo.Position,
+    center_x_opt: Option<f64>,
+    center_y_opt: Option<f64>,
+    offset: f64,
+    step_position: f64,
+) -> SmoothPoints {
+    let source_dir = handle_direction(source_position)
+    let target_dir = handle_direction(target_position)
+    let source_gapped = sangue.geo.Point { x: source.x + source_dir.x * offset, y: source.y + source_dir.y * offset }
+    let target_gapped = sangue.geo.Point { x: target.x + target_dir.x * offset, y: target.y + target_dir.y * offset }
+    let dir = step_direction(source_gapped, source_position, target_gapped)
+    let horizontal = dir.x != 0.0
+    let curr_dir = axis_value(dir, horizontal)
+
+    let default_center = edge_center(source.x, source.y, target.x, target.y)
+    let default_offset_x = default_center.offset_x
+    let default_offset_y = default_center.offset_y
+
+    let points: Vec<sangue.geo.Point> = []
+    let center_x: f64 = 0.0
+    let center_y: f64 = 0.0
+    let source_gap_offset = sangue.geo.Point { x: 0.0, y: 0.0 }
+    let target_gap_offset = sangue.geo.Point { x: 0.0, y: 0.0 }
+
+    if axis_value(source_dir, horizontal) * axis_value(target_dir, horizontal) == -1.0 {
+        // opposite handle positions, default case
+        if horizontal {
+            let fallback = source_gapped.x + (target_gapped.x - source_gapped.x) * step_position
+            center_x = center_x_opt ?? fallback
+            center_y = center_y_opt ?? ((source_gapped.y + target_gapped.y) / 2.0)
+        } else {
+            center_x = center_x_opt ?? ((source_gapped.x + target_gapped.x) / 2.0)
+            let fallback = source_gapped.y + (target_gapped.y - source_gapped.y) * step_position
+            center_y = center_y_opt ?? fallback
+        }
+
+        let vertical_start = sangue.geo.Point { x: center_x, y: source_gapped.y }
+        let vertical_end = sangue.geo.Point { x: center_x, y: target_gapped.y }
+        let horizontal_start = sangue.geo.Point { x: source_gapped.x, y: center_y }
+        let horizontal_end = sangue.geo.Point { x: target_gapped.x, y: center_y }
+
+        if axis_value(source_dir, horizontal) == curr_dir {
+            if horizontal {
+                points.push(vertical_start)
+                points.push(vertical_end)
+            } else {
+                points.push(horizontal_start)
+                points.push(horizontal_end)
+            }
+        } else {
+            if horizontal {
+                points.push(horizontal_start)
+                points.push(horizontal_end)
+            } else {
+                points.push(vertical_start)
+                points.push(vertical_end)
+            }
+        }
+    } else {
+        // same side or mixed sides: take x from source and y from target, or the opposite
+        let source_target = sangue.geo.Point { x: source_gapped.x, y: target_gapped.y }
+        let target_source = sangue.geo.Point { x: target_gapped.x, y: source_gapped.y }
+        if horizontal {
+            if source_dir.x == curr_dir { points.push(target_source) } else { points.push(source_target) }
+        } else {
+            if source_dir.y == curr_dir { points.push(source_target) } else { points.push(target_source) }
+        }
+
+        if source_position == target_position {
+            let diff = (axis_value(source, horizontal) - axis_value(target, horizontal)).abs()
+            if diff <= offset {
+                let gap_offset = std.f64.min(offset - 1.0, offset - diff)
+                if axis_value(source_dir, horizontal) == curr_dir {
+                    let sign = if axis_value(source_gapped, horizontal) > axis_value(source, horizontal) { -1.0 } else { 1.0 }
+                    source_gap_offset = set_axis(source_gap_offset, horizontal, sign * gap_offset)
+                } else {
+                    let sign = if axis_value(target_gapped, horizontal) > axis_value(target, horizontal) { -1.0 } else { 1.0 }
+                    target_gap_offset = set_axis(target_gap_offset, horizontal, sign * gap_offset)
+                }
+            }
+        }
+
+        if source_position != target_position {
+            let opposite_horizontal = !horizontal
+            let is_same_dir = axis_value(source_dir, horizontal) == axis_value(target_dir, opposite_horizontal)
+            let source_gt_target_oppo = axis_value(source_gapped, opposite_horizontal) > axis_value(target_gapped, opposite_horizontal)
+            let source_lt_target_oppo = axis_value(source_gapped, opposite_horizontal) < axis_value(target_gapped, opposite_horizontal)
+            let source_dir_value = axis_value(source_dir, horizontal)
+            let flip_source_target = (source_dir_value == 1.0 && ((!is_same_dir && source_gt_target_oppo) || (is_same_dir && source_lt_target_oppo)))
+                || (source_dir_value != 1.0 && ((!is_same_dir && source_lt_target_oppo) || (is_same_dir && source_gt_target_oppo)))
+            if flip_source_target {
+                if horizontal {
+                    points[0] = source_target
+                } else {
+                    points[0] = target_source
+                }
+            }
+        }
+
+        let source_gap_point = sangue.geo.Point { x: source_gapped.x + source_gap_offset.x, y: source_gapped.y + source_gap_offset.y }
+        let target_gap_point = sangue.geo.Point { x: target_gapped.x + target_gap_offset.x, y: target_gapped.y + target_gap_offset.y }
+        let max_x_distance = std.f64.max((source_gap_point.x - points[0].x).abs(), (target_gap_point.x - points[0].x).abs())
+        let max_y_distance = std.f64.max((source_gap_point.y - points[0].y).abs(), (target_gap_point.y - points[0].y).abs())
+
+        if max_x_distance >= max_y_distance {
+            center_x = (source_gap_point.x + target_gap_point.x) / 2.0
+            center_y = points[0].y
+        } else {
+            center_x = points[0].x
+            center_y = (source_gap_point.y + target_gap_point.y) / 2.0
+        }
+    }
+
+    let gapped_source = sangue.geo.Point { x: source_gapped.x + source_gap_offset.x, y: source_gapped.y + source_gap_offset.y }
+    let gapped_target = sangue.geo.Point { x: target_gapped.x + target_gap_offset.x, y: target_gapped.y + target_gap_offset.y }
+
+    let path_points: Vec<sangue.geo.Point> = []
+    let candidates: Vec<sangue.geo.Point> = []
+    candidates.push(source)
+    candidates.push(gapped_source)
+    for p in points {
+        candidates.push(p)
+    }
+    candidates.push(gapped_target)
+    candidates.push(target)
+
+    for candidate in candidates {
+        let n = path_points.len()
+        if n >= 2 {
+            let a = path_points[n - 2]
+            let b = path_points[n - 1]
+            // drop b if the path runs straight through it, otherwise it would shrink the bend of the next corner
+            if point_is_between(a, b, candidate) {
+                let _ = path_points.pop() ?? sangue.geo.Point {}
+            }
+        }
+        path_points.push(candidate)
+    }
+
+    SmoothPoints {
+        points: path_points
+        center_x
+        center_y
+        default_offset_x
+        default_offset_y
+    }
+}
+
+priv fn get_bend(a: sangue.geo.Point, b: sangue.geo.Point, c: sangue.geo.Point, size: f64) -> str {
+    let bend_size = std.f64.min(a.distance_to(b) / 2.0, std.f64.min(b.distance_to(c) / 2.0, size))
+    let x = b.x
+    let y = b.y
+
+    if (a.x == x && x == c.x) || (a.y == y && y == c.y) {
+        return "L${x} ${y}"
+    }
+
+    if a.y == y {
+        let x_dir = if a.x < c.x { -1.0 } else { 1.0 }
+        let y_dir = if a.y < c.y { 1.0 } else { -1.0 }
+        return "L ${x + bend_size * x_dir},${y}Q ${x},${y} ${x},${y + bend_size * y_dir}"
+    }
+
+    let x_dir = if a.x < c.x { 1.0 } else { -1.0 }
+    let y_dir = if a.y < c.y { -1.0 } else { 1.0 }
+    "L ${x},${y + bend_size * y_dir}Q ${x},${y} ${x + bend_size * x_dir},${y}"
+}
+
+/// The smooth step (orthogonal with rounded corners) edge path from xyflow.
+pub fn smooth_step_path(params: SmoothStepParams) -> EdgePath {
+    let computed = smooth_step_points(
+        sangue.geo.Point { x: params.source_x, y: params.source_y },
+        params.source_position,
+        sangue.geo.Point { x: params.target_x, y: params.target_y },
+        params.target_position,
+        params.center_x,
+        params.center_y,
+        params.offset,
+        params.step_position,
+    )
+    let points = computed.points
+    let path = "M${points[0].x} ${points[0].y}"
+    if points.len() > 2 {
+        for i in 1..points.len() - 1 {
+            path.push(get_bend(points[i - 1], points[i], points[i + 1], params.border_radius))
+        }
+    }
+    let last = points.len() - 1
+    path.push("L${points[last].x} ${points[last].y}")
+    EdgePath {
+        path
+        label_x: computed.center_x
+        label_y: computed.center_y
+        offset_x: computed.default_offset_x
+        offset_y: computed.default_offset_y
+    }
+}
+
+/// A step edge is a smooth step edge with square corners.
+pub fn step_path(params: StepParams) -> EdgePath {
+    smooth_step_path(SmoothStepParams {
+        source_x: params.source_x
+        source_y: params.source_y
+        source_position: params.source_position
+        target_x: params.target_x
+        target_y: params.target_y
+        target_position: params.target_position
+        border_radius: 0.0
+        offset: params.offset
+    })
+}
+
+/// Route an edge with a built-in style.
+pub fn edge_path_for(style: EdgeStyle, position: EdgePosition, options: PathOptions) -> EdgePath {
+    match style {
+        .Bezier => bezier_path(BezierParams {
+            source_x: position.source_x
+            source_y: position.source_y
+            source_position: position.source_position
+            target_x: position.target_x
+            target_y: position.target_y
+            target_position: position.target_position
+            curvature: options.curvature
+        })
+        .Straight => straight_path(StraightParams {
+            source_x: position.source_x
+            source_y: position.source_y
+            target_x: position.target_x
+            target_y: position.target_y
+        })
+        .Step => step_path(StepParams {
+            source_x: position.source_x
+            source_y: position.source_y
+            source_position: position.source_position
+            target_x: position.target_x
+            target_y: position.target_y
+            target_position: position.target_position
+            offset: options.offset
+        })
+        .SmoothStep => smooth_step_path(SmoothStepParams {
+            source_x: position.source_x
+            source_y: position.source_y
+            source_position: position.source_position
+            target_x: position.target_x
+            target_y: position.target_y
+            target_position: position.target_position
+            border_radius: options.border_radius
+            offset: options.offset
+            step_position: options.step_position
+        })
+        .SimpleBezier => simple_bezier_path(SimpleBezierParams {
+            source_x: position.source_x
+            source_y: position.source_y
+            source_position: position.source_position
+            target_x: position.target_x
+            target_y: position.target_y
+            target_position: position.target_position
+        })
+    }
+}

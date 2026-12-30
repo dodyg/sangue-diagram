@@ -1,0 +1,189 @@
+namespace sangue_flow_ui
+
+priv fn node_screen_center(s: State, node_id: str) -> (f32, f32) {
+    let idx = sangue.graph.find_node_index(s.flow.nodes, node_id) ?? 0u64
+    let node = s.flow.nodes[idx]
+    let position = sangue.graph.node_absolute_position(node, s.flow.node_origin)
+    let dimensions = sangue.graph.node_dimensions(node)
+    let screen = sangue.geo.renderer_point_to_point(
+        sangue.geo.Point {
+            x: position.x + dimensions.width / 2.0
+            y: position.y + dimensions.height / 2.0
+        },
+        s.flow.viewport,
+    )
+    (screen.x.to_f32(), screen.y.to_f32())
+}
+
+priv fn handle_screen_center(
+    s: State,
+    node_id: str,
+    handle_type: sangue.model.HandleType,
+    handle_id: Option<str>,
+) -> (f32, f32) {
+    let idx = sangue.graph.find_node_index(s.flow.nodes, node_id) ?? 0u64
+    let node = s.flow.nodes[idx]
+    let handle = match sangue.graph.find_handle(
+        s.flow.nodes,
+        node_id,
+        handle_type,
+        handle_id,
+        s.flow.connection_mode,
+    ) {
+        .Some(handle) => handle
+        .None => return (0.0, 0.0)
+    }
+    let center = sangue.graph.get_handle_position(node, handle, true)
+    let screen = sangue.geo.renderer_point_to_point(center, s.flow.viewport)
+    (screen.x.to_f32(), screen.y.to_f32())
+}
+
+priv fn node_count(s: State) -> u64 { s.flow.nodes.len() }
+
+test "draw renders the canvas and sidebar" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(512u64, 1180.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.slab.v.decl.len() > 40u64
+}
+
+test "clicking a node selects it and dragging moves it" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(512u64, 1180.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    let (sx, sy) = node_screen_center(s, "start")
+    let before_x = s.flow.nodes[0].position.x
+    let before_y = s.flow.nodes[0].position.y
+
+    w.input_with(mut s, ui.Input.Down { x: sx, y: sy }, draw, on)
+    assert s.flow.nodes[0].selected
+    assert s.mode == .DragNode
+
+    w.input_with(mut s, ui.Input.Move { x: sx + 40.0, y: sy + 24.0 }, draw, on)
+    assert s.flow.nodes[0].dragging
+
+    w.input_with(mut s, ui.Input.Up { x: sx + 40.0, y: sy + 24.0 }, draw, on)
+    assert s.mode == .Idle
+    assert !s.flow.nodes[0].dragging
+    assert s.flow.nodes[0].position.x != before_x
+    assert s.flow.nodes[0].position.y != before_y
+}
+
+test "dragging the background pans the viewport" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(512u64, 1180.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    let vx = s.flow.viewport.x
+    let vy = s.flow.viewport.y
+    w.input_with(mut s, ui.Input.Down { x: 30.0, y: 680.0 }, draw, on)
+    assert s.mode == .Pan
+    w.input_with(mut s, ui.Input.Move { x: 90.0, y: 650.0 }, draw, on)
+    w.input_with(mut s, ui.Input.Up { x: 90.0, y: 650.0 }, draw, on)
+    assert s.mode == .Idle
+    assert s.flow.viewport.x != vx
+    assert s.flow.viewport.y != vy
+}
+
+test "wheel zooms around the pointer" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(512u64, 1180.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    let z0 = s.flow.viewport.zoom
+    w.input_with(mut s, ui.Input.Wheel { x: 440.0, y: 360.0, dy: -24.0 }, draw, on)
+    let z1 = s.flow.viewport.zoom
+    assert z1 > z0
+    w.input_with(mut s, ui.Input.Wheel { x: 440.0, y: 360.0, dy: 24.0, precise: true }, draw, on)
+    assert s.flow.viewport.zoom < z1
+}
+
+test "dragging from a handle to another handle connects nodes" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(512u64, 1180.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    let edges_before = s.flow.edges.len()
+    let (hx, hy) = handle_screen_center(s, "start", .Source, .None)
+    let (tx, ty) = handle_screen_center(s, "done", .Target, .None)
+
+    w.input_with(mut s, ui.Input.Down { x: hx, y: hy }, draw, on)
+    assert s.mode == .Connect
+    assert s.flow.connection.is_in_progress()
+    w.input_with(mut s, ui.Input.Move { x: tx, y: ty }, draw, on)
+    w.input_with(mut s, ui.Input.Up { x: tx, y: ty }, draw, on)
+    assert s.mode == .Idle
+    assert !s.flow.connection.is_in_progress()
+    assert s.flow.edges.len() == edges_before + 1u64
+    let new_edge = sangue.graph.find_edge_index(s.flow.edges, "xy-edge__start-done")
+    assert new_edge.is_some()
+}
+
+test "sidebar buttons add and delete nodes" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(512u64, 1180.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    let add = ui.key("root").child("sidebar").child("actions2").child("add")
+    w.input_with(mut s, ui.Input.Activate { id: add }, draw, on)
+    assert node_count(s) == 6u64
+    assert s.flow.edges.len() == 5u64
+
+    // Select a node by clicking it, then use the Delete button.
+    let (sx, sy) = node_screen_center(s, "start")
+    w.input_with(mut s, ui.Input.Down { x: sx, y: sy }, draw, on)
+    w.input_with(mut s, ui.Input.Up { x: sx, y: sy }, draw, on)
+    let delete_button = ui.key("root").child("sidebar").child("actions2").child("delete")
+    w.input_with(mut s, ui.Input.Activate { id: delete_button }, draw, on)
+    assert node_count(s) == 5u64
+    // start's two edges were removed with it
+    assert s.flow.edges.len() == 3u64
+}
+
+test "keyboard shortcuts fit, add and reset" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(512u64, 1180.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    let fit_zoom = s.flow.viewport.zoom
+    w.input_with(mut s, ui.Input.Wheel { x: 440.0, y: 360.0, dy: -24.0 }, draw, on)
+    assert s.flow.viewport.zoom > fit_zoom
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: 'f' } }, draw, on)
+    assert s.flow.viewport.zoom == fit_zoom
+
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: 'a' } }, draw, on)
+    assert node_count(s) == 6u64
+
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: 'r' } }, draw, on)
+    assert node_count(s) == 5u64
+    assert s.flow.edges.len() == 5u64
+    assert s.flow.viewport.zoom == fit_zoom
+}
+
+test "shift box selection and double-click add" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(512u64, 1180.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // A box around everything selects all five nodes (shift + drag on empty canvas).
+    on_down(mut s, 10.0, 10.0, .Left, true, 1u32)
+    assert s.mode == .BoxSelect
+    on_move(mut s, 860.0, 700.0)
+    on_up(mut s, 860.0, 700.0)
+    assert s.mode == .Idle
+    assert s.flow.selected_node_ids().len() == 5u64
+
+    // A double click on an empty spot adds a node there.
+    on_down(mut s, 30.0, 680.0, .Left, false, 2u32)
+    assert node_count(s) == 6u64
+    assert s.mode == .Idle
+}

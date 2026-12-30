@@ -1,0 +1,847 @@
+namespace sangue.flow
+
+/// The flow store: nodes, edges, viewport, selection, drag, connection and resize state.
+pub struct Flow {
+    pub nodes: Vec<sangue.model.Node>
+    pub edges: Vec<sangue.model.Edge>
+    pub viewport: sangue.geo.Viewport
+    pub width: f64
+    pub height: f64
+    pub min_zoom: f64
+    pub max_zoom: f64
+    pub translate_extent: sangue.geo.Extent
+    pub node_extent: sangue.geo.Extent
+    pub node_origin: sangue.geo.Point
+    pub snap_grid: sangue.geo.Point
+    pub snap_to_grid: bool
+    pub connection_mode: sangue.model.ConnectionMode
+    pub connection_radius: f64
+    pub connection_line_style: sangue.edge_path.EdgeStyle
+    pub connection_line_options: sangue.edge_path.PathOptions
+    pub elevate_nodes_on_select: bool
+    pub z_index_mode: sangue.model.ZIndexMode
+    pub nodes_draggable: bool
+    pub nodes_connectable: bool
+    pub elements_selectable: bool
+    pub pan_on_drag: sangue.panzoom.PanOnDrag
+    pub pan_on_scroll: bool
+    pub pan_on_scroll_mode: sangue.panzoom.PanOnScrollMode
+    pub pan_on_scroll_speed: f64
+    pub zoom_on_scroll: bool
+    pub zoom_on_pinch: bool
+    pub zoom_on_double_click: bool
+    pub prevent_scrolling: bool
+    pub connection: sangue.connection.ConnectionState
+    pub drag_items: Vec<sangue.drag.DragItem>
+    pub dragging_node_id: Option<str>
+    pub multi_selection_active: bool
+}
+
+pub fn Flow.new(width: f64, height: f64) -> Flow {
+    Flow {
+        nodes: []
+        edges: []
+        viewport: sangue.geo.Viewport.identity()
+        width
+        height
+        min_zoom: 0.5
+        max_zoom: 2.0
+        translate_extent: sangue.geo.Extent.infinite()
+        node_extent: sangue.geo.Extent.infinite()
+        node_origin: sangue.geo.Point {}
+        snap_grid: sangue.geo.Point { x: 1.0, y: 1.0 }
+        snap_to_grid: false
+        connection_mode: .Strict
+        connection_radius: 20.0
+        connection_line_style: .Bezier
+        connection_line_options: sangue.edge_path.PathOptions {}
+        elevate_nodes_on_select: true
+        z_index_mode: .Basic
+        nodes_draggable: true
+        nodes_connectable: true
+        elements_selectable: true
+        pan_on_drag: .All
+        pan_on_scroll: false
+        pan_on_scroll_mode: .Free
+        pan_on_scroll_speed: 0.5
+        zoom_on_scroll: true
+        zoom_on_pinch: true
+        zoom_on_double_click: true
+        prevent_scrolling: true
+        connection: .Idle
+        drag_items: []
+        dragging_node_id: .None
+        multi_selection_active: false
+    }
+}
+
+/// A flow with initial nodes and edges, with internals refreshed.
+pub fn Flow.with_nodes(move f: Flow, move nodes: Vec<sangue.model.Node>) -> Flow {
+    f.nodes = nodes
+    f.refresh()
+    f
+}
+
+pub fn Flow.with_edges(move f: Flow, move edges: Vec<sangue.model.Edge>) -> Flow {
+    f.edges = edges
+    f
+}
+
+pub fn Flow.with_snap_to_grid(move f: Flow, grid: sangue.geo.Point) -> Flow {
+    f.snap_to_grid = true
+    f.snap_grid = grid
+    f
+}
+
+pub fn Flow.with_connection_mode(move f: Flow, mode: sangue.model.ConnectionMode) -> Flow {
+    f.connection_mode = mode
+    f
+}
+
+pub fn Flow.with_zoom_range(move f: Flow, min_zoom: f64, max_zoom: f64) -> Flow {
+    f.min_zoom = min_zoom
+    f.max_zoom = max_zoom
+    f
+}
+
+pub fn Flow.with_node_origin(move f: Flow, origin: sangue.geo.Point) -> Flow {
+    f.node_origin = origin
+    f.refresh()
+    f
+}
+
+pub fn Flow.with_translate_extent(move f: Flow, extent: sangue.geo.Extent) -> Flow {
+    f.translate_extent = extent
+    f
+}
+
+/// Screen-space extent used by pan/zoom constraints.
+pub fn Flow.screen_extent(f: Flow) -> sangue.geo.Extent {
+    sangue.geo.Extent {
+        min: sangue.geo.Point { x: 0.0, y: 0.0 }
+        max: sangue.geo.Point { x: f.width, y: f.height }
+    }
+}
+
+/// Recompute node internals (absolute positions, z, handles).
+pub fn Flow.refresh(mut f: Flow) {
+    sangue.graph.update_internals(mut f.nodes, sangue.graph.InternalsOptions {
+        node_origin: f.node_origin
+        node_extent: .Some(f.node_extent)
+        elevate_nodes_on_select: f.elevate_nodes_on_select
+        z_index_mode: f.z_index_mode
+    })
+}
+
+pub fn Flow.node_index(f: Flow, id: str) -> Option<u64> {
+    sangue.graph.find_node_index(f.nodes, id)
+}
+
+pub fn Flow.edge_index(f: Flow, id: str) -> Option<u64> {
+    sangue.graph.find_edge_index(f.edges, id)
+}
+
+priv fn contains_str(items: [str], value: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == value {
+            return true
+        }
+    }
+    false
+}
+
+// --- Changes ---
+
+/// Apply node changes, then recompute internals.
+pub fn Flow.apply_node_changes(mut f: Flow, changes: [sangue.changes.NodeChange]) {
+    let nodes = std.mem.take(mut f.nodes)
+    f.nodes = sangue.changes.apply_node_changes(move nodes, changes)
+    f.refresh()
+}
+
+/// Apply edge changes.
+pub fn Flow.apply_edge_changes(mut f: Flow, changes: [sangue.changes.EdgeChange]) {
+    let edges = std.mem.take(mut f.edges)
+    f.edges = sangue.changes.apply_edge_changes(move edges, changes)
+}
+
+pub fn Flow.add_node(mut f: Flow, move node: sangue.model.Node) {
+    f.nodes.push(node)
+    f.refresh()
+}
+
+/// Add an edge unless a duplicate connection exists. Returns true when it was added.
+pub fn Flow.add_edge(mut f: Flow, move edge: sangue.model.Edge) -> bool {
+    let before = f.edges.len()
+    let edges = std.mem.take(mut f.edges)
+    f.edges = sangue.graph.add_edge(move edges, move edge)
+    f.edges.len() > before
+}
+
+pub fn Flow.remove_node(mut f: Flow, id: str) {
+    let nodes = std.mem.take(mut f.nodes)
+    let kept: Vec<sangue.model.Node> = []
+    for node in move nodes {
+        if node.id != id {
+            kept.push(node)
+        }
+    }
+    f.nodes = kept
+    let edges = std.mem.take(mut f.edges)
+    let kept_edges: Vec<sangue.model.Edge> = []
+    for edge in move edges {
+        if edge.source != id && edge.target != id {
+            kept_edges.push(edge)
+        }
+    }
+    f.edges = kept_edges
+    f.refresh()
+}
+
+pub fn Flow.remove_edge(mut f: Flow, id: str) {
+    let edges = std.mem.take(mut f.edges)
+    let kept: Vec<sangue.model.Edge> = []
+    for edge in move edges {
+        if edge.id != id {
+            kept.push(edge)
+        }
+    }
+    f.edges = kept
+}
+
+// --- Selection ---
+
+pub fn Flow.selected_node_ids(f: Flow) -> Vec<str> {
+    let result: Vec<str> = []
+    for i in 0..f.nodes.len() {
+        if f.nodes[i].selected {
+            result.push(f.nodes[i].id.clone())
+        }
+    }
+    result
+}
+
+pub fn Flow.selected_edge_ids(f: Flow) -> Vec<str> {
+    let result: Vec<str> = []
+    for i in 0..f.edges.len() {
+        if f.edges[i].selected {
+            result.push(f.edges[i].id.clone())
+        }
+    }
+    result
+}
+
+/// Select a node. With `additive`, existing selection is kept.
+pub fn Flow.select_node(mut f: Flow, id: str, additive: bool) {
+    let idx = match f.node_index(id) {
+        .Some(i) => i
+        .None => return
+    }
+    if !f.nodes[idx].selectable || !f.elements_selectable {
+        return
+    }
+    let changes: Vec<sangue.changes.NodeChange> = []
+    if !additive {
+        for i in 0..f.nodes.len() {
+            if f.nodes[i].selected && f.nodes[i].id != id {
+                changes.push(sangue.changes.node_select_change(f.nodes[i].id.clone(), false))
+            }
+        }
+    }
+    if !f.nodes[idx].selected {
+        changes.push(sangue.changes.node_select_change(id.clone(), true))
+    }
+    if changes.len() > 0 {
+        f.apply_node_changes(changes)
+    }
+}
+
+pub fn Flow.unselect_node(mut f: Flow, id: str) {
+    let idx = match f.node_index(id) {
+        .Some(i) => i
+        .None => return
+    }
+    if f.nodes[idx].selected {
+        let changes: Vec<sangue.changes.NodeChange> = []
+        changes.push(sangue.changes.node_select_change(id.clone(), false))
+        f.apply_node_changes(changes)
+    }
+}
+
+pub fn Flow.toggle_node_selection(mut f: Flow, id: str) {
+    let idx = match f.node_index(id) {
+        .Some(i) => i
+        .None => return
+    }
+    if f.nodes[idx].selected {
+        f.unselect_node(id)
+    } else {
+        f.select_node(id, true)
+    }
+}
+
+pub fn Flow.select_edge(mut f: Flow, id: str, additive: bool) {
+    let idx = match f.edge_index(id) {
+        .Some(i) => i
+        .None => return
+    }
+    if !f.edges[idx].selectable || !f.elements_selectable {
+        return
+    }
+    let changes: Vec<sangue.changes.EdgeChange> = []
+    if !additive {
+        for i in 0..f.edges.len() {
+            if f.edges[i].selected && f.edges[i].id != id {
+                changes.push(sangue.changes.edge_select_change(f.edges[i].id.clone(), false))
+            }
+        }
+    }
+    if !f.edges[idx].selected {
+        changes.push(sangue.changes.edge_select_change(id.clone(), true))
+    }
+    if changes.len() > 0 {
+        f.apply_edge_changes(changes)
+    }
+}
+
+/// Deselect all edges without touching node selection.
+pub fn Flow.clear_edge_selection(mut f: Flow) {
+    let edge_changes: Vec<sangue.changes.EdgeChange> = []
+    for i in 0..f.edges.len() {
+        if f.edges[i].selected {
+            edge_changes.push(sangue.changes.edge_select_change(f.edges[i].id.clone(), false))
+        }
+    }
+    if edge_changes.len() > 0 {
+        f.apply_edge_changes(edge_changes)
+    }
+}
+
+pub fn Flow.clear_selection(mut f: Flow) {
+    let node_changes: Vec<sangue.changes.NodeChange> = []
+    for i in 0..f.nodes.len() {
+        if f.nodes[i].selected {
+            node_changes.push(sangue.changes.node_select_change(f.nodes[i].id.clone(), false))
+        }
+    }
+    if node_changes.len() > 0 {
+        f.apply_node_changes(node_changes)
+    }
+    let edge_changes: Vec<sangue.changes.EdgeChange> = []
+    for i in 0..f.edges.len() {
+        if f.edges[i].selected {
+            edge_changes.push(sangue.changes.edge_select_change(f.edges[i].id.clone(), false))
+        }
+    }
+    if edge_changes.len() > 0 {
+        f.apply_edge_changes(edge_changes)
+    }
+}
+
+pub fn Flow.select_all(mut f: Flow) {
+    let node_changes: Vec<sangue.changes.NodeChange> = []
+    for i in 0..f.nodes.len() {
+        if !f.nodes[i].selected && f.nodes[i].selectable && !f.nodes[i].hidden {
+            node_changes.push(sangue.changes.node_select_change(f.nodes[i].id.clone(), true))
+        }
+    }
+    if node_changes.len() > 0 {
+        f.apply_node_changes(node_changes)
+    }
+    let edge_changes: Vec<sangue.changes.EdgeChange> = []
+    for i in 0..f.edges.len() {
+        if !f.edges[i].selected && f.edges[i].selectable && !f.edges[i].hidden {
+            edge_changes.push(sangue.changes.edge_select_change(f.edges[i].id.clone(), true))
+        }
+    }
+    if edge_changes.len() > 0 {
+        f.apply_edge_changes(edge_changes)
+    }
+}
+
+/// Delete selected nodes (and their descendants) and selected edges.
+pub fn Flow.delete_selection(mut f: Flow) {
+    let node_ids = f.selected_node_ids()
+    let edge_ids = f.selected_edge_ids()
+    let plan = sangue.graph.get_elements_to_remove(f.nodes, f.edges, node_ids, edge_ids)
+
+    let nodes = std.mem.take(mut f.nodes)
+    let kept_nodes: Vec<sangue.model.Node> = []
+    for node in move nodes {
+        if !contains_str(plan.node_ids, node.id) {
+            kept_nodes.push(node)
+        }
+    }
+    f.nodes = kept_nodes
+
+    let edges = std.mem.take(mut f.edges)
+    let kept_edges: Vec<sangue.model.Edge> = []
+    for edge in move edges {
+        if !contains_str(plan.edge_ids, edge.id) {
+            kept_edges.push(edge)
+        }
+    }
+    f.edges = kept_edges
+
+    f.connection = sangue.connection.ConnectionState.Idle
+    f.drag_items = []
+    f.dragging_node_id = .None
+    f.refresh()
+}
+
+pub fn Flow.delete_node(mut f: Flow, id: str) {
+    let plan = sangue.graph.get_elements_to_remove(f.nodes, f.edges, [id.clone()], [])
+    let nodes = std.mem.take(mut f.nodes)
+    let kept_nodes: Vec<sangue.model.Node> = []
+    for node in move nodes {
+        if !contains_str(plan.node_ids, node.id) {
+            kept_nodes.push(node)
+        }
+    }
+    f.nodes = kept_nodes
+    let edges = std.mem.take(mut f.edges)
+    let kept_edges: Vec<sangue.model.Edge> = []
+    for edge in move edges {
+        if !contains_str(plan.edge_ids, edge.id) {
+            kept_edges.push(edge)
+        }
+    }
+    f.edges = kept_edges
+    f.refresh()
+}
+
+/// Select all nodes whose bounds lie fully inside a screen-space selection rectangle.
+pub fn Flow.select_in_rect(mut f: Flow, rect: sangue.geo.Rect, additive: bool) {
+    let ids = sangue.graph.get_nodes_inside_ids(f.nodes, rect, f.viewport, true, true)
+    let changes: Vec<sangue.changes.NodeChange> = []
+    for i in 0..f.nodes.len() {
+        let inside = contains_str(ids, f.nodes[i].id)
+        let wanted = inside || (additive && f.nodes[i].selected)
+        if f.nodes[i].selectable && f.nodes[i].selected != wanted {
+            changes.push(sangue.changes.node_select_change(f.nodes[i].id.clone(), wanted))
+        }
+    }
+    if changes.len() > 0 {
+        f.apply_node_changes(changes)
+    }
+}
+
+// --- Viewport ---
+
+pub fn Flow.set_viewport(mut f: Flow, viewport: sangue.geo.Viewport) {
+    f.viewport = sangue.panzoom.set_viewport_constrained(
+        viewport, f.min_zoom, f.max_zoom, f.screen_extent(), f.translate_extent,
+    )
+}
+
+pub fn Flow.pan_by(mut f: Flow, delta: sangue.geo.Point) {
+    f.viewport = sangue.panzoom.pan_by(f.viewport, delta, f.screen_extent(), f.translate_extent)
+}
+
+pub fn Flow.zoom_in(mut f: Flow) {
+    f.viewport = sangue.panzoom.zoom_in(f.viewport, f.min_zoom, f.max_zoom, f.screen_extent(), f.translate_extent)
+}
+
+pub fn Flow.zoom_out(mut f: Flow) {
+    f.viewport = sangue.panzoom.zoom_out(f.viewport, f.min_zoom, f.max_zoom, f.screen_extent(), f.translate_extent)
+}
+
+pub fn Flow.zoom_to(mut f: Flow, zoom: f64) {
+    f.viewport = sangue.panzoom.scale_to(
+        f.viewport, zoom, f.min_zoom, f.max_zoom, f.screen_extent(), f.translate_extent,
+    )
+}
+
+pub fn Flow.scale_by(mut f: Flow, factor: f64) {
+    f.viewport = sangue.panzoom.scale_by(
+        f.viewport, factor, f.min_zoom, f.max_zoom, f.screen_extent(), f.translate_extent,
+    )
+}
+
+pub fn Flow.set_center(mut f: Flow, x: f64, y: f64, zoom: Option<f64>) {
+    f.viewport = sangue.panzoom.set_center(
+        f.viewport, x, y, f.width, f.height, zoom, f.min_zoom, f.max_zoom, f.screen_extent(), f.translate_extent,
+    )
+}
+
+/// Fit the viewport to the nodes. Returns false when there are no nodes with dimensions.
+pub fn Flow.fit_view(
+    mut f: Flow,
+    padding: sangue.geo.Padding,
+    include_hidden: bool,
+    only_ids: [str],
+) -> bool {
+    let maybe = sangue.graph.fit_view_viewport(
+        f.nodes, f.width, f.height, f.min_zoom, f.max_zoom, padding, include_hidden, only_ids,
+    )
+    match maybe {
+        .Some(vp) => {
+            f.viewport = vp
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn Flow.fit_bounds(mut f: Flow, bounds: sangue.geo.Rect, padding: sangue.geo.Padding) {
+    f.viewport = sangue.geo.get_viewport_for_bounds(
+        bounds, f.width, f.height, f.min_zoom, f.max_zoom, padding,
+    )
+}
+
+pub fn Flow.visible_rect(f: Flow) -> sangue.geo.Rect {
+    sangue.panzoom.visible_rect(f.viewport, f.width, f.height)
+}
+
+pub fn Flow.nodes_bounds(f: Flow) -> sangue.geo.Rect {
+    sangue.graph.get_nodes_bounds(f.nodes, f.node_origin)
+}
+
+/// Pan/zoom filter parameters reflecting the flow's options.
+pub fn Flow.filter_params(f: Flow) -> sangue.panzoom.FilterParams {
+    sangue.panzoom.FilterParams {
+        zoom_on_scroll: f.zoom_on_scroll
+        zoom_on_pinch: f.zoom_on_pinch
+        pan_on_drag: f.pan_on_drag
+        pan_on_scroll: f.pan_on_scroll
+        zoom_on_double_click: f.zoom_on_double_click
+        user_selection_active: false
+        connection_in_progress: f.connection.is_in_progress()
+    }
+}
+
+/// Apply a wheel event (pan on scroll, pinch or wheel zoom). Returns true if the viewport changed.
+pub fn Flow.handle_wheel(
+    mut f: Flow,
+    pointer: sangue.geo.Point,
+    delta_x: f64,
+    delta_y: f64,
+    delta_mode: u8,
+    ctrl: bool,
+    shift: bool,
+    is_mac: bool,
+) -> bool {
+    let event = sangue.panzoom.FilterEvent { kind: .Wheel, ctrl }
+    if !sangue.panzoom.filter_allows(f.filter_params(), event) {
+        return false
+    }
+    let old = f.viewport
+    let extent = f.screen_extent()
+    if f.pan_on_scroll && !(ctrl && f.zoom_on_pinch) {
+        f.viewport = sangue.panzoom.pan_on_scroll(
+            old, delta_x, delta_y, delta_mode, shift, f.pan_on_scroll_mode, f.pan_on_scroll_speed, is_mac,
+            extent, f.translate_extent,
+        )
+    } else {
+        f.viewport = sangue.panzoom.zoom_on_scroll(
+            old, pointer, delta_y, delta_mode, ctrl, is_mac, f.min_zoom, f.max_zoom, extent, f.translate_extent,
+        )
+    }
+    f.viewport.x != old.x || f.viewport.y != old.y || f.viewport.zoom != old.zoom
+}
+
+// --- Drag ---
+
+pub fn Flow.drag_options(f: Flow) -> sangue.drag.DragOptions {
+    sangue.drag.DragOptions {
+        nodes_draggable: f.nodes_draggable
+        node_extent: .Some(f.node_extent)
+        snap_grid: f.snap_grid
+        snap_to_grid: f.snap_to_grid
+        node_origin: f.node_origin
+    }
+}
+
+/// Begin dragging a node. Unselected nodes get selected first (unless additive selection is active).
+pub fn Flow.start_node_drag(mut f: Flow, node_id: str, pointer_flow: sangue.geo.Point) -> bool {
+    let idx = match f.node_index(node_id) {
+        .Some(i) => i
+        .None => return false
+    }
+    let node_selected = f.nodes[idx].selected
+    if !node_selected && !f.multi_selection_active {
+        f.select_node(node_id, false)
+    }
+    let items = sangue.drag.get_drag_items(
+        f.nodes, f.drag_options(), pointer_flow, Option.Some(node_id.clone()), false,
+    )
+    let has_items = items.len() > 0
+    f.drag_items = items
+    f.dragging_node_id = if has_items { Option.Some(node_id.clone()) } else { .None }
+    has_items
+}
+
+/// Move all active drag items to the new pointer position (in flow coordinates).
+pub fn Flow.drag_to(mut f: Flow, pointer_flow: sangue.geo.Point) -> bool {
+    if f.drag_items.len() == 0 {
+        return false
+    }
+    let items = std.mem.take(mut f.drag_items)
+    let changed = sangue.drag.update_drag_items(mut items, f.nodes, pointer_flow, f.drag_options())
+    f.drag_items = items
+    if changed {
+        let changes = sangue.drag.drag_changes(f.drag_items, true)
+        f.apply_node_changes(changes)
+    }
+    changed
+}
+
+/// Finish the current drag, leaving nodes at their final positions with dragging=false.
+pub fn Flow.end_node_drag(mut f: Flow) {
+    if f.drag_items.len() == 0 {
+        f.dragging_node_id = .None
+        return
+    }
+    let changes = sangue.drag.drag_changes(f.drag_items, false)
+    f.drag_items = []
+    f.dragging_node_id = .None
+    f.apply_node_changes(changes)
+}
+
+// --- Connections ---
+
+pub fn Flow.start_connection(
+    mut f: Flow,
+    node_id: str,
+    handle_id: Option<str>,
+    handle_type: sangue.model.HandleType,
+    pointer_flow: sangue.geo.Point,
+) -> bool {
+    if !f.nodes_connectable {
+        return false
+    }
+    f.connection = sangue.connection.start_connection(
+        f.nodes, node_id, handle_id, handle_type, pointer_flow, f.connection_mode,
+    )
+    f.connection.is_in_progress()
+}
+
+pub fn Flow.update_connection(mut f: Flow, pointer_flow: sangue.geo.Point) {
+    let state = std.mem.replace(mut f.connection, sangue.connection.ConnectionState.Idle)
+    f.connection = sangue.connection.update_connection(
+        state, f.nodes, pointer_flow, f.connection_radius, f.connection_mode,
+    )
+}
+
+/// Finish a connection and add its edge when valid. Returns the connection.
+pub fn Flow.end_connection(mut f: Flow) -> Option<sangue.model.Connection> {
+    let state = std.mem.replace(mut f.connection, sangue.connection.ConnectionState.Idle)
+    let finished = sangue.connection.finish_connection(state, f.nodes, f.connection_mode)
+    match finished {
+        .Some(connection) => {
+            if sangue.connection.connection_is_allowed(connection.clone(), f.connection_mode, f.nodes) {
+                let edges = std.mem.take(mut f.edges)
+                f.edges = sangue.graph.add_connection(move edges, connection.clone())
+            }
+            .Some(connection)
+        }
+        .None => .None
+    }
+}
+
+pub fn Flow.cancel_connection(mut f: Flow) {
+    f.connection = sangue.connection.ConnectionState.Idle
+}
+
+/// Path for the current connection line, if a connection is in progress.
+pub fn Flow.connection_line(f: Flow) -> Option<sangue.edge_path.EdgePath> {
+    sangue.connection.connection_line_path(f.connection, f.connection_line_style, f.connection_line_options)
+}
+
+/// Absolute source and target points of an edge.
+pub fn Flow.edge_position(f: Flow, edge: sangue.model.Edge) -> Option<sangue.edge_path.EdgePosition> {
+    let source_idx = match sangue.graph.find_node_index(f.nodes, edge.source) {
+        .Some(i) => i
+        .None => return .None
+    }
+    let target_idx = match sangue.graph.find_node_index(f.nodes, edge.target) {
+        .Some(i) => i
+        .None => return .None
+    }
+    sangue.graph.get_edge_position(
+        edge.id,
+        f.nodes[source_idx],
+        edge.source_handle,
+        f.nodes[target_idx],
+        edge.target_handle,
+        f.connection_mode,
+    )
+}
+
+/// Computed path of an edge.
+pub fn Flow.edge_path(f: Flow, edge: sangue.model.Edge) -> Option<sangue.edge_path.EdgePath> {
+    match f.edge_position(edge.clone()) {
+        .Some(position) => .Some(sangue.edge_path.edge_path_for(
+            edge.edge_style, position, edge.path_options,
+        ))
+        .None => .None
+    }
+}
+
+// --- Resize ---
+
+/// Starting values for a resize gesture on a node.
+pub fn Flow.resize_start(f: Flow, node_id: str, pointer_flow: sangue.geo.Point) -> Option<sangue.resize.ResizeStartValues> {
+    let idx = match f.node_index(node_id) {
+        .Some(i) => i
+        .None => return .None
+    }
+    let node = f.nodes[idx]
+    let dimensions = sangue.graph.node_dimensions(node)
+    let snapped = if f.snap_to_grid { sangue.geo.snap_position(pointer_flow, f.snap_grid) } else { pointer_flow }
+    let aspect = if dimensions.height != 0.0 { dimensions.width / dimensions.height } else { 1.0 }
+    .Some(sangue.resize.ResizeStartValues {
+        width: dimensions.width
+        height: dimensions.height
+        x: node.position.x
+        y: node.position.y
+        pointer_x: snapped.x
+        pointer_y: snapped.y
+        aspect_ratio: aspect
+    })
+}
+
+/// Compute the dimensions after a resize pointer move, including parent and child extents.
+pub fn Flow.resize_step(
+    f: Flow,
+    node_id: str,
+    control: sangue.resize.ControlPosition,
+    start: sangue.resize.ResizeStartValues,
+    pointer_flow: sangue.geo.Point,
+    boundaries: sangue.resize.ResizeBoundaries,
+    keep_aspect_ratio: bool,
+) -> Option<sangue.resize.ResizedDimensions> {
+    let idx = match f.node_index(node_id) {
+        .Some(i) => i
+        .None => return .None
+    }
+    let node = f.nodes[idx]
+    let origin = node.origin ?? f.node_origin
+    let snapped = if f.snap_to_grid { sangue.geo.snap_position(pointer_flow, f.snap_grid) } else { pointer_flow }
+    let pointer = sangue.resize.ResizePointer {
+        x: pointer_flow.x
+        y: pointer_flow.y
+        x_snapped: snapped.x
+        y_snapped: snapped.y
+    }
+
+    // Extent in parent-relative coordinates (same frame as start.x/start.y).
+    let extent: Option<sangue.geo.Extent> = .None
+    match node.extent {
+        .Bounds(bounds) => { extent = .Some(bounds) }
+        .Parent => {
+            match sangue.graph.parent_box_of(f.nodes, node) {
+                .Some(parent) => {
+                    extent = .Some(sangue.geo.Extent {
+                        min: sangue.geo.Point { x: 0.0, y: 0.0 }
+                        max: sangue.geo.Point { x: parent.dimensions.width, y: parent.dimensions.height }
+                    })
+                }
+                .None => {}
+            }
+        }
+        .Unbounded => {}
+    }
+
+    // Combined extent of children that must stay inside the node.
+    let child_extent: Option<sangue.geo.Extent> = .None
+    let parent_frame = sangue.geo.Point { x: start.x, y: start.y }
+    for i in 0..f.nodes.len() {
+        let child = f.nodes[i]
+        if child.parent_id is .Some(pid) {
+            if pid == node_id {
+                let constrained = match child.extent {
+                    .Parent => true
+                    _ => child.expand_parent
+                }
+                if constrained {
+                    let dimensions = sangue.graph.node_dimensions(child)
+                    let child_rect = sangue.resize.node_to_child_extent(
+                        child.position_absolute, dimensions, node.position_absolute, parent_frame,
+                    )
+                    match child_extent {
+                        .Some(existing) => {
+                            child_extent = .Some(sangue.geo.Extent {
+                                min: sangue.geo.Point {
+                                    x: std.f64.min(existing.min.x, child_rect.min.x)
+                                    y: std.f64.min(existing.min.y, child_rect.min.y)
+                                }
+                                max: sangue.geo.Point {
+                                    x: std.f64.max(existing.max.x, child_rect.max.x)
+                                    y: std.f64.max(existing.max.y, child_rect.max.y)
+                                }
+                            })
+                        }
+                        .None => { child_extent = .Some(child_rect) }
+                    }
+                }
+            }
+        }
+    }
+
+    .Some(sangue.resize.get_dimensions_after_resize(
+        start,
+        sangue.resize.get_control_direction(control),
+        pointer,
+        boundaries,
+        keep_aspect_ratio,
+        origin,
+        extent,
+        child_extent,
+    ))
+}
+
+/// Apply a computed resize result to the node.
+pub fn Flow.resize_node(mut f: Flow, node_id: str, result: sangue.resize.ResizedDimensions) {
+    let changes = sangue.resize.resize_changes(node_id.clone(), result)
+    f.apply_node_changes(changes)
+}
+
+/// Reparent a node while keeping its absolute position, like xyflow's changeParentNode.
+pub fn Flow.change_parent(mut f: Flow, node_id: str, parent_id: Option<str>) {
+    let idx = match f.node_index(node_id) {
+        .Some(i) => i
+        .None => return
+    }
+    let node = f.nodes[idx]
+    let child_position = node.position_absolute
+    let origin = node.origin ?? f.node_origin
+    let dimensions = sangue.graph.node_dimensions(node)
+    let origin_x = origin.x * dimensions.width
+    let origin_y = origin.y * dimensions.height
+    let new_position = sangue.changes.NodePatch {}
+
+    match parent_id {
+        .None => {
+            new_position.position = .Some(sangue.geo.Point {
+                x: child_position.x + origin_x
+                y: child_position.y + origin_y
+            })
+            new_position.parent_id = sangue.changes.ParentPatch.Clear
+        }
+        .Some(pid) => {
+            if pid == node_id {
+                return
+            }
+            let parent_idx = match f.node_index(pid) {
+                .Some(i) => i
+                .None => return
+            }
+            let parent_position = f.nodes[parent_idx].position_absolute
+            new_position.position = .Some(sangue.geo.Point {
+                x: child_position.x + origin_x - parent_position.x
+                y: child_position.y + origin_y - parent_position.y
+            })
+            new_position.parent_id = sangue.changes.ParentPatch.Set(pid.clone())
+        }
+    }
+
+    let changes: Vec<sangue.changes.NodeChange> = []
+    changes.push(sangue.changes.node_update_change(node_id.clone(), new_position))
+    f.apply_node_changes(changes)
+}
+
+/// Minimap geometry for this flow.
+pub fn Flow.minimap_geometry(f: Flow, options: sangue.minimap.MinimapOptions) -> sangue.minimap.MinimapGeometry {
+    sangue.minimap.minimap_geometry(f.nodes, f.viewport, f.width, f.height, options)
+}

@@ -1,0 +1,401 @@
+namespace sangue_flow_ui
+
+/// Palette color for node `index`; shared by the canvas and the sidebar legend.
+pub fn node_color(index: u64) -> ui.Color {
+    match index % 5u64 {
+        0u64 => ui.Color.srgb(59u8, 130u8, 246u8, 1.0)
+        1u64 => ui.Color.srgb(16u8, 185u8, 129u8, 1.0)
+        2u64 => ui.Color.srgb(245u8, 158u8, 11u8, 1.0)
+        3u64 => ui.Color.srgb(236u8, 72u8, 153u8, 1.0)
+        _ => ui.Color.srgb(139u8, 92u8, 246u8, 1.0)
+    }
+}
+
+priv fn color_bg() -> ui.Color { ui.Color.srgb(10u8, 15u8, 28u8, 1.0) }
+
+priv fn color_grid() -> ui.Color { ui.Color.srgb(24u8, 34u8, 54u8, 1.0) }
+
+priv fn color_node_fill() -> ui.Color { ui.Color.srgb(30u8, 41u8, 59u8, 1.0) }
+
+priv fn color_node_selected() -> ui.Color { ui.Color.srgb(248u8, 250u8, 252u8, 1.0) }
+
+priv fn color_edge() -> ui.Color { ui.Color.srgb(100u8, 116u8, 139u8, 1.0) }
+
+priv fn color_edge_selected() -> ui.Color { ui.Color.srgb(96u8, 165u8, 250u8, 1.0) }
+
+priv fn color_handle_source() -> ui.Color { ui.Color.srgb(56u8, 189u8, 248u8, 1.0) }
+
+priv fn color_handle_target() -> ui.Color { ui.Color.srgb(244u8, 114u8, 182u8, 1.0) }
+
+priv fn color_panel() -> ui.Color { ui.Color.srgb(15u8, 23u8, 42u8, 1.0) }
+
+priv fn color_panel_border() -> ui.Color { ui.Color.srgb(51u8, 65u8, 85u8, 1.0) }
+
+priv fn color_label_bar() -> ui.Color { ui.Color.srgb(203u8, 213u8, 225u8, 1.0) }
+
+priv fn fill_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    if w <= 0.0 || h <= 0.0 {
+        return
+    }
+    let p0 = ui.canvas.Pt.new(x, y)
+    let p1 = ui.canvas.Pt.new(x + w, y)
+    let p2 = ui.canvas.Pt.new(x + w, y + h)
+    let p3 = ui.canvas.Pt.new(x, y + h)
+    c.tri_solid(p0, p1, p2, ink, 0u32)
+    c.tri_solid(p0, p2, p3, ink, 0u32)
+}
+
+priv fn stroke_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, width: f32, ink: ui.Color) {
+    if w <= 0.0 || h <= 0.0 {
+        return
+    }
+    let st = ui.canvas.StrokeStyle { width, ink }
+    let tl = ui.canvas.Pt.new(x, y)
+    let tr = ui.canvas.Pt.new(x + w, y)
+    let br = ui.canvas.Pt.new(x + w, y + h)
+    let bl = ui.canvas.Pt.new(x, y + h)
+    c.line(tl, tr, st)
+    c.line(tr, br, st)
+    c.line(br, bl, st)
+    c.line(bl, tl, st)
+}
+
+priv fn mod_positive_f32(value: f32, period: f32) -> f32 {
+    if period <= 0.0 {
+        return 0.0
+    }
+    let r = value - (value / period).trunc() * period
+    if r < 0.0 { r + period } else { r }
+}
+
+priv fn f32_min(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+priv fn f32_max(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+priv fn f64_min(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+priv fn f64_max(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+/// Map a flow point onto the canvas in points.
+priv fn to_pt(x: f64, y: f64, vp: sangue.geo.Viewport) -> ui.canvas.Pt {
+    ui.canvas.Pt.new((x * vp.zoom + vp.x).to_f32(), (y * vp.zoom + vp.y).to_f32())
+}
+
+/// Paint the background grid in screen space (kept between 24 and 120 points per cell).
+priv fn paint_grid(mut c: ui.canvas.Ctx, vp: sangue.geo.Viewport, width: f32, height: f32) {
+    let raw_step: f32 = 40.0 * vp.zoom.to_f32()
+    let step: f32 = f32_min(f32_max(raw_step, 24.0), 120.0)
+    let st = ui.canvas.StrokeStyle { width: 1.0, ink: color_grid() }
+    let ox = mod_positive_f32(vp.x.to_f32(), step)
+    let oy = mod_positive_f32(vp.y.to_f32(), step)
+
+    let x = ox
+    while x < width {
+        c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, height), st)
+        x += step
+    }
+    let y = oy
+    while y < height {
+        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(width, y), st)
+        y += step
+    }
+}
+
+/// Draw an SVG path string (M/L/C/Q/Z commands) through the viewport transform.
+priv fn paint_svg_path(mut c: ui.canvas.Ctx, path: str, vp: sangue.geo.Viewport, st: ui.canvas.StrokeStyle) {
+    let total = path.len()
+    let i: u64 = 0
+    let cur = ui.canvas.Pt.new(0.0, 0.0)
+    let start = cur
+
+    while i < total {
+        let b = path.byte(i)
+        if b == ' ' || b == ',' || b == '\n' || b == '\r' || b == '\t' {
+            i += 1
+            continue
+        }
+        let is_alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if !is_alpha {
+            i += 1
+            continue
+        }
+        let cmd = b
+        i += 1
+        if cmd == 'Z' || cmd == 'z' {
+            c.line(cur, start, st)
+            cur = start
+            continue
+        }
+
+        // Collect the numeric arguments up to the next command letter.
+        let nums: Vec<f64> = []
+        while i < total {
+            let ch = path.byte(i)
+            let ch_alpha = (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8)
+            if ch_alpha {
+                break
+            }
+            if ch == ' ' || ch == ',' || ch == '\n' || ch == '\r' || ch == '\t' {
+                i += 1
+                continue
+            }
+            let tok_start = i
+            while i < total {
+                let nc = path.byte(i)
+                let number_char = (nc >= 48u8 && nc <= 57u8) || nc == 46u8 || nc == 45u8 || nc == 43u8
+                if !number_char && !((nc == 101u8 || nc == 69u8) && i + 1u64 < total) {
+                    break
+                }
+                if nc == 101u8 || nc == 69u8 {
+                    // exponent: only consumed when followed by a digit or sign and digit
+                    let next_c = path.byte(i + 1u64)
+                    let next_ok = (next_c >= 48u8 && next_c <= 57u8) || next_c == 45u8 || next_c == 43u8
+                    if !next_ok {
+                        break
+                    }
+                }
+                i += 1
+            }
+            if i == tok_start {
+                i += 1
+                continue
+            }
+            let token = path[tok_start..i]
+            let value = std.num.parse_f64(token) ?? 0.0
+            nums.push(value)
+        }
+
+        if cmd == 'M' {
+            let k: u64 = 0
+            while k + 1u64 < nums.len() {
+                let pt = to_pt(nums[k], nums[k + 1u64], vp)
+                if k == 0u64 {
+                    cur = pt
+                    start = pt
+                } else {
+                    c.line(cur, pt, st)
+                    cur = pt
+                }
+                k += 2u64
+            }
+        } else if cmd == 'L' {
+            let k: u64 = 0
+            while k + 1u64 < nums.len() {
+                let pt = to_pt(nums[k], nums[k + 1u64], vp)
+                c.line(cur, pt, st)
+                cur = pt
+                k += 2u64
+            }
+        } else if cmd == 'Q' {
+            let k: u64 = 0
+            while k + 3u64 < nums.len() {
+                let ctrl = to_pt(nums[k], nums[k + 1u64], vp)
+                let end = to_pt(nums[k + 2u64], nums[k + 3u64], vp)
+                c.quad_bezier(cur, ctrl, end, st)
+                cur = end
+                k += 4u64
+            }
+        } else if cmd == 'C' {
+            let k: u64 = 0
+            while k + 5u64 < nums.len() {
+                let c1 = to_pt(nums[k], nums[k + 1u64], vp)
+                let c2 = to_pt(nums[k + 2u64], nums[k + 3u64], vp)
+                let end = to_pt(nums[k + 4u64], nums[k + 5u64], vp)
+                c.cubic_bezier(cur, c1, c2, end, st)
+                cur = end
+                k += 6u64
+            }
+        }
+    }
+}
+
+priv fn sorted_node_order(nodes: [sangue.model.Node]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..nodes.len() {
+        order.push(i)
+    }
+    for i in 1..order.len() {
+        let current = order[i]
+        let current_z = nodes[current].z
+        let j = i
+        while j > 0 && nodes[order[j - 1u64]].z > current_z {
+            order[j] = order[j - 1u64]
+            j -= 1
+        }
+        order[j] = current
+    }
+    order
+}
+
+priv fn paint_node(
+    mut c: ui.canvas.Ctx,
+    s: State,
+    node_index: u64,
+    width: f32,
+    height: f32,
+) {
+    let flow = s.flow
+    let node = flow.nodes[node_index]
+    if node.hidden {
+        return
+    }
+    let vp = flow.viewport
+    let position = sangue.graph.node_absolute_position(node, flow.node_origin)
+    let dimensions = sangue.graph.node_dimensions(node)
+    let x = (position.x * vp.zoom + vp.x).to_f32()
+    let y = (position.y * vp.zoom + vp.y).to_f32()
+    let w = (dimensions.width * vp.zoom).to_f32()
+    let h = (dimensions.height * vp.zoom).to_f32()
+    if x > width + 40.0 || y > height + 40.0 || x + w < -40.0 || y + h < -40.0 {
+        return
+    }
+
+    fill_rect(mut c, x, y, w, h, color_node_fill())
+    if node.selected {
+        // subtle selection tint
+        fill_rect(mut c, x, y, w, h, ui.Color.srgb(59u8, 130u8, 246u8, 0.22))
+        stroke_rect(mut c, x, y, w, h, 2.5, color_node_selected())
+    } else {
+        stroke_rect(mut c, x, y, w, h, 1.5, node_color(node_index))
+    }
+
+    // A label bar stands in for text (canvas text lives in the sidebar list).
+    let label_bar_w = f32_min(f32_max(node.label.len().to_f32() * 6.5 * vp.zoom.to_f32(), 14.0), f32_max(w - 16.0, 14.0))
+    let label_bar_h: f32 = 3.0
+    fill_rect(
+        mut c,
+        x + w / 2.0 - label_bar_w / 2.0,
+        y + h / 2.0 - label_bar_h / 2.0,
+        label_bar_w,
+        label_bar_h,
+        color_label_bar(),
+    )
+
+    if flow.nodes_connectable && node.connectable {
+        let handle_radius: f32 = f32_max(3.5, 4.0 * vp.zoom.to_f32())
+        for i in 0..node.source_handles.len() {
+            let handle = node.source_handles[i]
+            let hs_x = (position.x + handle.x + handle.width / 2.0) * vp.zoom + vp.x
+            let hs_y = (position.y + handle.y + handle.height / 2.0) * vp.zoom + vp.y
+            fill_rect(
+                mut c,
+                hs_x.to_f32() - handle_radius,
+                hs_y.to_f32() - handle_radius,
+                handle_radius * 2.0,
+                handle_radius * 2.0,
+                color_handle_source(),
+            )
+        }
+        for i in 0..node.target_handles.len() {
+            let handle = node.target_handles[i]
+            let hs_x = (position.x + handle.x + handle.width / 2.0) * vp.zoom + vp.x
+            let hs_y = (position.y + handle.y + handle.height / 2.0) * vp.zoom + vp.y
+            fill_rect(
+                mut c,
+                hs_x.to_f32() - handle_radius,
+                hs_y.to_f32() - handle_radius,
+                handle_radius * 2.0,
+                handle_radius * 2.0,
+                color_handle_target(),
+            )
+        }
+    }
+}
+
+priv fn paint_minimap(s: State, mut c: ui.canvas.Ctx, width: f32, height: f32) {
+    let mm_w: f32 = 190.0
+    let mm_h: f32 = 130.0
+    let ox = width - mm_w - 18.0
+    let oy = height - mm_h - 18.0
+    let options = sangue.minimap.MinimapOptions {
+        width: mm_w.to_f64()
+        height: mm_h.to_f64()
+        offset_scale: 4.0
+    }
+    let g = s.flow.minimap_geometry(options)
+    fill_rect(mut c, ox - 4.0, oy - 4.0, mm_w + 8.0, mm_h + 8.0, color_panel())
+    stroke_rect(mut c, ox - 4.0, oy - 4.0, mm_w + 8.0, mm_h + 8.0, 1.0, color_panel_border())
+
+    if g.width <= 0.0 || g.height <= 0.0 {
+        return
+    }
+
+    for i in 0..s.flow.nodes.len() {
+        let node = s.flow.nodes[i]
+        if node.hidden {
+            continue
+        }
+        let position = sangue.graph.node_absolute_position(node, s.flow.node_origin)
+        let dimensions = sangue.graph.node_dimensions(node)
+        let px = ox + ((position.x - g.x) / g.width * mm_w.to_f64()).to_f32()
+        let py = oy + ((position.y - g.y) / g.height * mm_h.to_f64()).to_f32()
+        let pw = f32_max((dimensions.width / g.width * mm_w.to_f64()).to_f32(), 2.0)
+        let ph = f32_max((dimensions.height / g.height * mm_h.to_f64()).to_f32(), 2.0)
+        let ink = if node.selected { color_node_selected() } else { ui.Color.srgb(100u8, 116u8, 139u8, 1.0) }
+        fill_rect(mut c, px, py, pw, ph, ink)
+    }
+
+    let vb = g.view_bounds
+    let vx = ox + ((vb.x - g.x) / g.width * mm_w.to_f64()).to_f32()
+    let vy = oy + ((vb.y - g.y) / g.height * mm_h.to_f64()).to_f32()
+    let vw = (vb.width / g.width * mm_w.to_f64()).to_f32()
+    let vh = (vb.height / g.height * mm_h.to_f64()).to_f32()
+    stroke_rect(mut c, vx, vy, vw, vh, 1.5, color_edge_selected())
+}
+
+/// Paint the whole interactive flow on a canvas of `width` x `height` points.
+pub fn paint_flow(s: State, mut c: ui.canvas.Ctx, width: f32, height: f32) {
+    fill_rect(mut c, 0.0, 0.0, width, height, color_bg())
+    paint_grid(mut c, s.flow.viewport, width, height)
+
+    // Edges below nodes.
+    for i in 0..s.flow.edges.len() {
+        let edge = s.flow.edges[i]
+        if edge.hidden {
+            continue
+        }
+        match s.flow.edge_path(edge) {
+            .Some(path) => {
+                let ink = if edge.selected { color_edge_selected() } else { color_edge() }
+                let width_px: f32 = if edge.selected { 2.5 } else { 1.6 }
+                let st = if edge.animated {
+                    ui.canvas.StrokeStyle { width: width_px, ink, dash_period: 10.0, dash_duty: 0.55 }
+                } else {
+                    ui.canvas.StrokeStyle { width: width_px, ink }
+                }
+                paint_svg_path(mut c, path.path, s.flow.viewport, st)
+            }
+            .None => {}
+        }
+    }
+
+    // Temporary connection line.
+    match s.flow.connection_line() {
+        .Some(line) => {
+            let st = ui.canvas.StrokeStyle {
+                width: 2.0
+                ink: color_edge_selected()
+                dash_period: 8.0
+                dash_duty: 0.6
+            }
+            paint_svg_path(mut c, line.path, s.flow.viewport, st)
+        }
+        .None => {}
+    }
+
+    let order = sorted_node_order(s.flow.nodes)
+    for oi in 0..order.len() {
+        paint_node(mut c, s, order[oi], width, height)
+    }
+
+    if s.mode == .BoxSelect {
+        let x0 = f32_min(s.select_start.x.to_f32(), s.select_current.x.to_f32())
+        let y0 = f32_min(s.select_start.y.to_f32(), s.select_current.y.to_f32())
+        let x1 = f32_max(s.select_start.x.to_f32(), s.select_current.x.to_f32())
+        let y1 = f32_max(s.select_start.y.to_f32(), s.select_current.y.to_f32())
+        fill_rect(mut c, x0, y0, x1 - x0, y1 - y0, ui.Color.srgb(59u8, 130u8, 246u8, 0.18))
+        stroke_rect(mut c, x0, y0, x1 - x0, y1 - y0, 1.5, color_edge_selected())
+    }
+
+    paint_minimap(s, mut c, width, height)
+}

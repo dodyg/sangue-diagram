@@ -1,0 +1,264 @@
+namespace sangue.drag
+
+/// A node being dragged, with the pointer offset and starting values.
+pub struct DragItem {
+    pub id: str
+    pub position: sangue.geo.Point
+    pub position_absolute: sangue.geo.Point
+    pub distance: sangue.geo.Point
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub extent: sangue.model.NodeExtent = .Unbounded
+    pub parent_id: Option<str> = .None
+    pub origin: Option<sangue.geo.Point> = .None
+    pub expand_parent: bool = false
+    pub dragging: bool = true
+}
+
+/// Options that affect how a drag updates positions.
+@derive(Copy) pub struct DragOptions {
+    pub nodes_draggable: bool = true
+    pub node_extent: Option<sangue.geo.Extent> = .None
+    pub snap_grid: sangue.geo.Point = sangue.geo.Point { x: 1.0, y: 1.0 }
+    pub snap_to_grid: bool = false
+    pub node_origin: sangue.geo.Point = sangue.geo.Point {}
+}
+
+pub fn DragOptions.default() -> DragOptions { DragOptions {} }
+
+/// Whether any ancestor of the node is selected.
+pub fn is_parent_selected(node: sangue.model.Node, nodes: [sangue.model.Node]) -> bool {
+    if node.parent_id is .None {
+        return false
+    }
+    let max_depth = nodes.len() + 1
+    let current_id: Option<str> = node.parent_id.clone()
+    for _ in 0..max_depth {
+        match current_id {
+            .None => return false
+            .Some(pid) => {
+                let idx = match sangue.graph.find_node_index(nodes, pid) {
+                    .Some(i) => i
+                    .None => return false
+                }
+                if nodes[idx].selected {
+                    return true
+                }
+                current_id = nodes[idx].parent_id.clone()
+            }
+        }
+    }
+    false
+}
+
+/// Collect all nodes that should move together with the dragged node.
+pub fn get_drag_items(
+    nodes: [sangue.model.Node],
+    options: DragOptions,
+    mouse_position: sangue.geo.Point,
+    node_id: Option<str>,
+    only_drag_node: bool,
+) -> Vec<DragItem> {
+    let result: Vec<DragItem> = []
+    let requested_id: str = match node_id {
+        .Some(id) => id.clone()
+        .None => ""
+    }
+
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let is_requested = node.id == requested_id && node_id.is_some()
+        let is_dragged = if only_drag_node { is_requested } else { node.selected || is_requested }
+        let draggable = node.draggable && options.nodes_draggable
+        let parent_selected = node.parent_id.is_some() && is_parent_selected(node, nodes)
+        if is_dragged && (only_drag_node || !parent_selected) && draggable {
+            let dimensions = sangue.graph.node_dimensions(node)
+            result.push(DragItem {
+                id: node.id.clone()
+                position: node.position
+                position_absolute: node.position_absolute
+                distance: sangue.geo.Point {
+                    x: mouse_position.x - node.position_absolute.x
+                    y: mouse_position.y - node.position_absolute.y
+                }
+                width: dimensions.width
+                height: dimensions.height
+                extent: node.extent
+                parent_id: node.parent_id.clone()
+                origin: node.origin
+                expand_parent: node.expand_parent
+                dragging: node.dragging
+            })
+        }
+    }
+    result
+}
+
+/// Snap offset shared by every node in a multi-node drag, computed from the first item.
+pub fn calculate_snap_offset(
+    items: [DragItem],
+    snap_grid: sangue.geo.Point,
+    x: f64,
+    y: f64,
+) -> Option<sangue.geo.Point> {
+    if items.len() == 0 {
+        return .None
+    }
+    let reference = items[0]
+    let ref_pos = sangue.geo.Point {
+        x: x - reference.distance.x
+        y: y - reference.distance.y
+    }
+    let ref_snapped = sangue.geo.snap_position(ref_pos, snap_grid)
+    .Some(sangue.geo.Point {
+        x: ref_snapped.x - ref_pos.x
+        y: ref_snapped.y - ref_pos.y
+    })
+}
+
+/// The node extent applicable to one item of a multi-drag.
+pub fn get_drag_item_extent(
+    item: DragItem,
+    nodes_box: Option<sangue.geo.Box>,
+    node_extent: sangue.geo.Extent,
+) -> sangue.geo.Extent {
+    match nodes_box {
+        .None => node_extent
+        .Some(box) => {
+            if !(item.extent is .Unbounded) {
+                return node_extent
+            }
+            sangue.geo.Extent {
+                min: sangue.geo.Point {
+                    x: item.position_absolute.x - box.x + node_extent.min.x
+                    y: item.position_absolute.y - box.y + node_extent.min.y
+                }
+                max: sangue.geo.Point {
+                    x: item.position_absolute.x + item.width - box.x2 + node_extent.max.x
+                    y: item.position_absolute.y + item.height - box.y2 + node_extent.max.y
+                }
+            }
+        }
+    }
+}
+
+priv fn drag_items_box(items: [DragItem]) -> sangue.geo.Box {
+    if items.len() == 0 {
+        return sangue.geo.Box {}
+    }
+    let box = sangue.geo.Box {
+        x: items[0].position_absolute.x
+        y: items[0].position_absolute.y
+        x2: items[0].position_absolute.x + items[0].width
+        y2: items[0].position_absolute.y + items[0].height
+    }
+    for i in 1..items.len() {
+        box = sangue.geo.bounds_of_boxes(box, sangue.geo.Box {
+            x: items[i].position_absolute.x
+            y: items[i].position_absolute.y
+            x2: items[i].position_absolute.x + items[i].width
+            y2: items[i].position_absolute.y + items[i].height
+        })
+    }
+    box
+}
+
+/// Update every drag item for the new pointer position. Returns true when any item moved.
+pub fn update_drag_items(
+    mut drag_items: Vec<DragItem>,
+    nodes: [sangue.model.Node],
+    pointer: sangue.geo.Point,
+    options: DragOptions,
+) -> bool {
+    if drag_items.len() == 0 {
+        return false
+    }
+    let global_extent = options.node_extent ?? sangue.geo.Extent.infinite()
+    let is_multi = drag_items.len() > 1
+    let nodes_box: Option<sangue.geo.Box> = .None
+    if is_multi && options.node_extent.is_some() {
+        nodes_box = .Some(drag_items_box(drag_items))
+    }
+    let snap_offset: Option<sangue.geo.Point> = if is_multi && options.snap_to_grid {
+        calculate_snap_offset(drag_items, options.snap_grid, pointer.x, pointer.y)
+    } else {
+        .None
+    }
+
+    let has_change = false
+    for i in 0..drag_items.len() {
+        let item_id = drag_items[i].id.clone()
+        if sangue.graph.find_node_index(nodes, item_id).is_none() {
+            continue
+        }
+        let next_position = sangue.geo.Point {
+            x: pointer.x - drag_items[i].distance.x
+            y: pointer.y - drag_items[i].distance.y
+        }
+        if options.snap_to_grid {
+            match snap_offset {
+                .Some(offset) => {
+                    next_position = sangue.geo.Point {
+                        x: (next_position.x + offset.x).round()
+                        y: (next_position.y + offset.y).round()
+                    }
+                }
+                .None => {
+                    next_position = sangue.geo.snap_position(next_position, options.snap_grid)
+                }
+            }
+        }
+
+        let adjusted = get_drag_item_extent(drag_items[i], nodes_box, global_extent)
+        let calculated = match sangue.graph.calculate_node_position(
+            drag_items[i].id,
+            next_position,
+            nodes,
+            options.node_origin,
+            adjusted,
+        ) {
+            .Some(c) => c
+            .None => continue
+        }
+
+        let changed = drag_items[i].position.x != calculated.position.x
+            || drag_items[i].position.y != calculated.position.y
+        has_change = has_change || changed
+        drag_items[i].position = calculated.position
+        drag_items[i].position_absolute = calculated.position_absolute
+    }
+    has_change
+}
+
+/// Position changes for the updated drag items.
+pub fn drag_changes(items: [DragItem], dragging: bool) -> Vec<sangue.changes.NodeChange> {
+    let changes: Vec<sangue.changes.NodeChange> = []
+    for i in 0..items.len() {
+        changes.push(sangue.changes.NodeChange.Position {
+            id: items[i].id.clone()
+            position: .Some(items[i].position)
+            position_absolute: .Some(items[i].position_absolute)
+            dragging: .Some(dragging)
+        })
+    }
+    changes
+}
+
+/// Snapshots of dragged nodes with their drag positions applied, like xyflow's drag event payloads.
+pub fn drag_node_snapshots(
+    items: [DragItem],
+    nodes: [sangue.model.Node],
+    dragging: bool,
+) -> Vec<sangue.model.Node> {
+    let result: Vec<sangue.model.Node> = []
+    for i in 0..items.len() {
+        if sangue.graph.find_node_index(nodes, items[i].id) is .Some(idx) {
+            let snapshot = nodes[idx].clone()
+            snapshot.position = items[i].position
+            snapshot.position_absolute = items[i].position_absolute
+            snapshot.dragging = dragging
+            result.push(snapshot)
+        }
+    }
+    result
+}

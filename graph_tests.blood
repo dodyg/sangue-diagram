@@ -1,0 +1,455 @@
+namespace sangue.graph
+
+priv fn node_a() -> sangue.model.Node {
+    sangue.model.Node { id: "a", position: sangue.geo.Point { x: 0.0, y: 0.0 }, width: 100.0, height: 40.0 }
+}
+
+test "node dimensions and origin" {
+    let node = sangue.model.Node {
+        id: "a"
+        position: sangue.geo.Point { x: 50.0, y: 20.0 }
+        width: 100.0
+        height: 40.0
+        origin: .Some(sangue.geo.Point { x: 0.5, y: 0.5 })
+    }
+    let dims = node_dimensions(node)
+    assert dims.width == 100.0
+    assert dims.height == 40.0
+    let top_left = node_position_with_origin(node, sangue.geo.Point {})
+    assert top_left.x == 0.0
+    assert top_left.y == 0.0
+
+    let measured = sangue.model.Node {
+        id: "m"
+        position: sangue.geo.Point {}
+        width: 100.0
+        height: 40.0
+        measured_width: .Some(120.0)
+        measured_height: .Some(60.0)
+        origin: .Some(sangue.geo.Point { x: 0.5, y: 0.5 })
+    }
+    let md = node_dimensions(measured)
+    assert md.width == 120.0
+    assert md.height == 60.0
+    let mpos = node_position_with_origin(measured, sangue.geo.Point {})
+    assert mpos.x == -60.0
+    assert mpos.y == -30.0
+}
+
+test "default handles and edge position" {
+    let nodes: Vec<sangue.model.Node> = []
+    nodes.push(node_a())
+    nodes.push(sangue.model.Node {
+        id: "b"
+        position: sangue.geo.Point { x: 200.0, y: 0.0 }
+        width: 100.0
+        height: 40.0
+    })
+    update_internals(mut nodes, InternalsOptions.default())
+
+    assert nodes[0].source_handles.len() == 1
+    assert nodes[0].target_handles.len() == 1
+    assert nodes[0].source_handles[0].position == .Bottom
+    assert nodes[0].target_handles[0].position == .Top
+
+    let pos = get_edge_position(
+        "e",
+        nodes[0],
+        .None,
+        nodes[1],
+        .None,
+        .Strict,
+    )
+    match pos {
+        .Some(p) => {
+            // source bottom handle center-bottom: (50, 43)
+            assert p.source_x == 50.0
+            assert p.source_y == 43.0
+            // target top handle: x = 200 + 47 + 3 = 250, y = -3
+            assert p.target_x == 250.0
+            assert p.target_y == -3.0
+            assert p.source_position == .Bottom
+            assert p.target_position == .Top
+        }
+        .None => assert false
+    }
+}
+
+test "explicit handles resolve by id" {
+    let nodes: Vec<sangue.model.Node> = []
+    let n = sangue.model.Node {
+        id: "a"
+        position: sangue.geo.Point {}
+        width: 100.0
+        height: 40.0
+        handles: [
+            sangue.model.NodeHandle.new(.Target, .Left, 0.0, 20.0).with_id("in"),
+            sangue.model.NodeHandle.new(.Source, .Right, 100.0, 20.0).with_id("out"),
+            sangue.model.NodeHandle.new(.Target, .Left, 0.0, 3.0).with_id("extra"),
+        ]
+    }
+    let b = sangue.model.Node {
+        id: "b"
+        position: sangue.geo.Point { x: 200.0, y: 0.0 }
+        width: 100.0
+        height: 40.0
+        handles: [sangue.model.NodeHandle.new(.Target, .Left, 0.0, 20.0).with_id("in")]
+    }
+    nodes.push(n)
+    nodes.push(b)
+    update_internals(mut nodes, InternalsOptions.default())
+    assert nodes[0].source_handles.len() == 1
+    assert nodes[0].target_handles.len() == 2
+
+    let out = find_handle(nodes, "a", .Source, Option.Some("out"), .Strict)
+    assert out is .Some(h) && h.position == .Right && h.id is .Some("out")
+
+    let pos = get_edge_position("e", nodes[0], Option.Some("out"), nodes[1], Option.Some("in"), .Strict)
+    match pos {
+        .Some(p) => {
+            assert p.source_x == 101.0
+            assert p.source_y == 20.5
+            assert p.target_x == 200.0
+            assert p.target_y == 20.5
+        }
+        .None => assert false
+    }
+
+    let missing = get_edge_position("e", nodes[0], Option.Some("nope"), nodes[1], Option.Some("in"), .Strict)
+    assert missing is .None
+}
+
+test "loose mode can connect target to target" {
+    let nodes: Vec<sangue.model.Node> = []
+    nodes.push(node_a())
+    nodes.push(sangue.model.Node {
+        id: "b"
+        position: sangue.geo.Point { x: 200.0, y: 0.0 }
+        width: 100.0
+        height: 40.0
+    })
+    update_internals(mut nodes, InternalsOptions.default())
+    // strict target handle lookup only sees target handles
+    let strict_ok = get_edge_position("e", nodes[0], Option.Some("missing"), nodes[1], .None, .Strict)
+    assert strict_ok is .None
+    // loose target lookup falls back to source handles when the target id is absent
+    let loose_ok = get_edge_position("e", nodes[0], .None, nodes[1], Option.Some("missing"), .Loose)
+    assert loose_ok is .None
+    let loose_target = get_edge_position("e", nodes[0], .None, nodes[1], .None, .Loose)
+    assert loose_target is .Some(p) && p.target_position == .Top
+}
+
+test "closest handle finds the target handle and returns its center" {
+    let nodes: Vec<sangue.model.Node> = []
+    nodes.push(node_a())
+    nodes.push(sangue.model.Node {
+        id: "b"
+        position: sangue.geo.Point { x: 200.0, y: 0.0 }
+        width: 100.0
+        height: 40.0
+    })
+    update_internals(mut nodes, InternalsOptions.default())
+
+    let found = get_closest_handle(
+        sangue.geo.Point { x: 251.0, y: 1.0 },
+        20.0,
+        nodes,
+        "a",
+        .Source,
+        .None,
+    )
+    match found {
+        .Some(h) => {
+            assert h.node_id == "b"
+            assert h.handle_type == .Target
+            assert h.x == 250.0
+            assert h.y == 0.0
+        }
+        .None => assert false
+    }
+
+    let none = get_closest_handle(
+        sangue.geo.Point { x: 1000.0, y: 1000.0 },
+        20.0,
+        nodes,
+        "a",
+        .Source,
+        .None,
+    )
+    assert none is .None
+
+    let self_only = get_closest_handle(
+        sangue.geo.Point { x: 50.0, y: 43.0 },
+        20.0,
+        nodes,
+        "a",
+        .Source,
+        .None,
+    )
+    assert self_only is .None
+}
+
+test "add edge dedupe and ids" {
+    let edges: Vec<sangue.model.Edge> = []
+    let edges = add_edge(move edges, sangue.model.Edge.new("e1", "a", "b"))
+    assert edges.len() == 1
+    let edges = add_edge(move edges, sangue.model.Edge.new("e2", "a", "b"))
+    assert edges.len() == 1
+    let edges = add_edge(move edges, sangue.model.Edge.new("e3", "", "b"))
+    assert edges.len() == 1
+    let edges = add_edge(move edges, sangue.model.Edge.new("e4", "b", "a"))
+    assert edges.len() == 2
+
+    let edges = add_connection(move edges, sangue.model.Connection.new("a", "b"))
+    assert edges.len() == 2
+
+    let edges = add_connection(move edges, sangue.model.Connection.new("b", "c"))
+    assert edges.len() == 3
+    assert edges[2].id == "xy-edge__b-c"
+
+    let with_handles = add_connection(
+        move edges,
+        sangue.model.Connection.new("a", "c").with_handles(Option.Some("out"), Option.Some("in")),
+    )
+    assert with_handles[3].id == "xy-edge__aout-cin"
+}
+
+test "reconnect edge" {
+    let edges: Vec<sangue.model.Edge> = []
+    edges.push(sangue.model.Edge.new("e1", "a", "b").with_label("x"))
+    let edges = reconnect_edge(
+        move edges,
+        "e1",
+        sangue.model.Connection.new("a", "c").with_handles(Option.Some("s"), .None),
+        false,
+    )
+    assert edges.len() == 1
+    assert edges[0].id == "e1"
+    assert edges[0].target == "c"
+    assert edges[0].label == "x"
+    assert edges[0].source_handle is .Some("s")
+
+    let edges = reconnect_edge(
+        move edges,
+        "e1",
+        sangue.model.Connection.new("a", "c"),
+        true,
+    )
+    assert edges[0].id == "xy-edge__a-c"
+
+    let edges = reconnect_edge(move edges, "missing", sangue.model.Connection.new("a", "c"), true)
+    assert edges.len() == 1
+    assert edges[0].id == "xy-edge__a-c"
+}
+
+test "neighbors and connected edges" {
+    let nodes: Vec<sangue.model.Node> = []
+    nodes.push(node_a())
+    nodes.push(sangue.model.Node { id: "b", position: sangue.geo.Point { x: 200.0, y: 0.0 }, width: 10.0, height: 10.0 })
+    nodes.push(sangue.model.Node { id: "c", position: sangue.geo.Point { x: 400.0, y: 0.0 }, width: 10.0, height: 10.0 })
+    let edges: Vec<sangue.model.Edge> = []
+    edges.push(sangue.model.Edge.new("e1", "a", "b"))
+    edges.push(sangue.model.Edge.new("e2", "b", "c"))
+
+    let out = get_outgoers("a", nodes, edges)
+    assert out.len() == 1 && out[0] == "b"
+    let inc = get_incomers("b", nodes, edges)
+    assert inc.len() == 1 && inc[0] == "a"
+    let connected = get_connected_edges(["b"], edges)
+    assert connected.len() == 2
+    let only_a = get_connected_edges(["a"], edges)
+    assert only_a.len() == 1 && only_a[0] == "e1"
+}
+
+test "bounds and fit view" {
+    let nodes: Vec<sangue.model.Node> = []
+    nodes.push(node_a())
+    nodes.push(sangue.model.Node { id: "b", position: sangue.geo.Point { x: 100.0, y: 100.0 }, width: 50.0, height: 50.0 })
+    nodes.push(sangue.model.Node {
+        id: "hidden"
+        position: sangue.geo.Point { x: 1000.0, y: 1000.0 }
+        width: 10.0
+        height: 10.0
+        hidden: true
+    })
+    let bounds = get_nodes_bounds(nodes, sangue.geo.Point {})
+    assert bounds.x == 0.0
+    assert bounds.y == 0.0
+    // getNodesBounds includes every node, hidden ones too
+    assert bounds.width == 1010.0
+    assert bounds.height == 1010.0
+
+    let visible_bounds = get_internal_nodes_bounds(nodes, false)
+    assert visible_bounds.width == 150.0
+    let all_bounds = get_internal_nodes_bounds(nodes, true)
+    assert all_bounds.width == 1010.0
+
+    let fit = fit_view_viewport(
+        nodes,
+        800.0,
+        600.0,
+        0.1,
+        2.0,
+        sangue.geo.Padding.all(0.0),
+        false,
+        [],
+    )
+    match fit {
+        .Some(vp) => {
+            assert vp.zoom == 2.0
+            assert vp.x == 400.0 - 75.0 * 2.0
+            assert vp.y == 300.0 - 75.0 * 2.0
+        }
+        .None => assert false
+    }
+
+    let empty = fit_view_viewport([], 800.0, 600.0, 0.1, 2.0, sangue.geo.Padding.all(0.0), false, [])
+    assert empty is .None
+}
+
+test "nodes inside viewport" {
+    let nodes: Vec<sangue.model.Node> = []
+    nodes.push(node_a()) // 0..100 x 0..40
+    nodes.push(sangue.model.Node { id: "b", position: sangue.geo.Point { x: 200.0, y: 0.0 }, width: 100.0, height: 40.0 })
+    update_internals(mut nodes, InternalsOptions.default())
+
+    let rect = sangue.geo.Rect.new(0.0, 0.0, 250.0, 100.0)
+    let fully = get_nodes_inside_ids(nodes, rect, sangue.geo.Viewport.identity(), false, false)
+    assert fully.len() == 1 && fully[0] == "a"
+    let partial = get_nodes_inside_ids(nodes, rect, sangue.geo.Viewport.identity(), true, false)
+    assert partial.len() == 2
+}
+
+test "calculate node position respects extent" {
+    let nodes: Vec<sangue.model.Node> = []
+    nodes.push(sangue.model.Node {
+        id: "a"
+        position: sangue.geo.Point {}
+        width: 50.0
+        height: 20.0
+        extent: .Bounds(sangue.geo.Extent {
+            min: sangue.geo.Point { x: 0.0, y: 0.0 }
+            max: sangue.geo.Point { x: 100.0, y: 100.0 }
+        })
+    })
+    update_internals(mut nodes, InternalsOptions.default())
+    let calc = calculate_node_position(
+        "a",
+        sangue.geo.Point { x: 200.0, y: -10.0 },
+        nodes,
+        sangue.geo.Point {},
+        sangue.geo.Extent.infinite(),
+    )
+    match calc {
+        .Some(c) => {
+            assert c.position_absolute.x == 50.0
+            assert c.position_absolute.y == 0.0
+            assert c.position.x == 50.0
+            assert c.position.y == 0.0
+        }
+        .None => assert false
+    }
+    assert calculate_node_position("missing", sangue.geo.Point {}, nodes, sangue.geo.Point {}, sangue.geo.Extent.infinite()) is .None
+}
+
+test "parent child absolute position and extent parent" {
+    let nodes: Vec<sangue.model.Node> = []
+    nodes.push(sangue.model.Node {
+        id: "parent"
+        position: sangue.geo.Point { x: 100.0, y: 100.0 }
+        width: 200.0
+        height: 200.0
+    })
+    nodes.push(sangue.model.Node {
+        id: "child"
+        position: sangue.geo.Point { x: 20.0, y: 30.0 }
+        width: 50.0
+        height: 20.0
+        parent_id: .Some("parent")
+        extent: .Parent
+    })
+    update_internals(mut nodes, InternalsOptions.default())
+    assert nodes[0].is_parent
+    assert nodes[1].position_absolute.x == 120.0
+    assert nodes[1].position_absolute.y == 130.0
+    assert nodes[1].z == 1
+
+    // moving the parent to the left moves the child; the child is clamped inside the parent
+    let calc = calculate_node_position(
+        "child",
+        sangue.geo.Point { x: 280.0, y: 280.0 },
+        nodes,
+        sangue.geo.Point {},
+        sangue.geo.Extent.infinite(),
+    )
+    match calc {
+        .Some(c) => {
+            assert c.position_absolute.x == 250.0
+            assert c.position_absolute.y == 280.0
+            // relative to parent
+            assert c.position.x == 150.0
+            assert c.position.y == 180.0
+        }
+        .None => assert false
+    }
+
+    let parent = parent_box_of(nodes, nodes[1])
+    let extent = get_node_extent(nodes[1], parent, sangue.geo.Extent.infinite())
+    assert extent.min.x == 100.0
+    assert extent.max.x == 300.0
+}
+
+test "selected nodes elevate z and edge z" {
+    let nodes: Vec<sangue.model.Node> = []
+    nodes.push(sangue.model.Node {
+        id: "a"
+        position: sangue.geo.Point {}
+        width: 50.0
+        height: 20.0
+        selected: true
+        z_index: 5
+    })
+    nodes.push(sangue.model.Node { id: "b", position: sangue.geo.Point { x: 100.0, y: 0.0 }, width: 50.0, height: 20.0 })
+    update_internals(mut nodes, InternalsOptions.default())
+    assert nodes[0].z == 1005
+    assert nodes[1].z == 0
+
+    let z = get_elevated_edge_z_index(nodes[0], nodes[1], false, 0, false, .Basic)
+    assert z == 0
+    let z2 = get_elevated_edge_z_index(nodes[0], nodes[1], true, 0, true, .Basic)
+    assert z2 == 2005
+    let dz = get_elevated_edge_z_index(nodes[0], nodes[1], true, 0, true, .Manual)
+    assert dz == 0
+}
+
+test "edge visibility" {
+    let nodes: Vec<sangue.model.Node> = []
+    nodes.push(node_a())
+    nodes.push(sangue.model.Node { id: "b", position: sangue.geo.Point { x: 200.0, y: 0.0 }, width: 100.0, height: 40.0 })
+    update_internals(mut nodes, InternalsOptions.default())
+    assert is_edge_visible(nodes[0], nodes[1], 400.0, 300.0, sangue.geo.Viewport.identity())
+    assert !is_edge_visible(nodes[0], nodes[1], 400.0, 300.0, sangue.geo.Viewport { x: -10000.0, y: -10000.0, zoom: 1.0 })
+}
+
+test "elements to remove include descendants and connected edges" {
+    let nodes: Vec<sangue.model.Node> = []
+    nodes.push(sangue.model.Node { id: "parent", position: sangue.geo.Point {}, width: 100.0, height: 100.0 })
+    nodes.push(sangue.model.Node { id: "child", position: sangue.geo.Point {}, width: 10.0, height: 10.0, parent_id: .Some("parent") })
+    nodes.push(sangue.model.Node { id: "keep", position: sangue.geo.Point {}, width: 10.0, height: 10.0 })
+    nodes.push(sangue.model.Node { id: "locked", position: sangue.geo.Point {}, width: 10.0, height: 10.0, deletable: false })
+    let edges: Vec<sangue.model.Edge> = []
+    edges.push(sangue.model.Edge.new("e1", "parent", "keep"))
+    edges.push(sangue.model.Edge.new("e2", "keep", "locked"))
+    edges.push(sangue.model.Edge.new("e3", "keep", "child"))
+
+    let plan = get_elements_to_remove(nodes, edges, ["parent", "locked"], ["e2"])
+    assert plan.node_ids.len() == 2
+    // order follows the node list: parent, child; the undeletable locked node stays
+    assert plan.node_ids[0] == "parent"
+    assert plan.node_ids[1] == "child"
+    assert plan.edge_ids.len() == 3
+    // connected edges come first in edge order, then explicitly requested edges
+    assert plan.edge_ids[0] == "e1"
+    assert plan.edge_ids[1] == "e3"
+    assert plan.edge_ids[2] == "e2"
+}

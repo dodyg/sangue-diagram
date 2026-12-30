@@ -1,0 +1,350 @@
+namespace sangue.connection
+
+/// State of an in-progress handle connection, mirroring xyflow's ConnectionState.
+pub enum ConnectionState {
+    Idle
+    InProgress(ConnectionInProgress)
+}
+
+/// A connection being dragged from a handle.
+pub struct ConnectionInProgress {
+    pub from_node_id: str
+    pub from_handle_id: Option<str> = .None
+    pub from_type: sangue.model.HandleType = .Source
+    pub from: sangue.geo.Point
+    pub from_position: sangue.geo.Position = .Bottom
+    pub to: sangue.geo.Point
+    pub to_handle: Option<sangue.model.HandleBounds> = .None
+    pub to_position: Option<sangue.geo.Position> = .None
+    pub to_node_id: Option<str> = .None
+    pub pointer: sangue.geo.Point
+    pub is_valid: Option<bool> = .None
+    pub connection: Option<sangue.model.Connection> = .None
+}
+
+pub fn ConnectionState.idle() -> ConnectionState { .Idle }
+
+pub fn ConnectionState.is_in_progress(s: ConnectionState) -> bool {
+    match s {
+        .Idle => false
+        .InProgress(_) => true
+    }
+}
+
+/// Start dragging a connection from a handle, if the handle exists.
+pub fn start_connection(
+    nodes: [sangue.model.Node],
+    from_node_id: str,
+    from_handle_id: Option<str>,
+    from_type: sangue.model.HandleType,
+    pointer: sangue.geo.Point,
+    connection_mode: sangue.model.ConnectionMode,
+) -> ConnectionState {
+    let node_idx = match sangue.graph.find_node_index(nodes, from_node_id) {
+        .Some(idx) => idx
+        .None => return .Idle
+    }
+    let node = nodes[node_idx]
+    let handle = match sangue.graph.find_handle(nodes, from_node_id, from_type, from_handle_id, connection_mode) {
+        .Some(h) => h
+        .None => return .Idle
+    }
+    let from_position = handle.position
+    let from = sangue.graph.get_handle_position(node, handle, true)
+    .InProgress(ConnectionInProgress {
+        from_node_id: from_node_id.clone()
+        from_handle_id: from_handle_id.clone()
+        from_type
+        from
+        from_position
+        to: pointer
+        to_handle: .None
+        to_position: .Some(from_position.opposite())
+        to_node_id: .None
+        pointer
+        is_valid: .None
+        connection: .None
+    })
+}
+
+/// Build and validate a connection onto a candidate target handle.
+pub fn connection_to_handle(
+    from_node_id: str,
+    from_handle_id: Option<str>,
+    from_type: sangue.model.HandleType,
+    handle: sangue.model.HandleBounds,
+    connection_mode: sangue.model.ConnectionMode,
+    nodes: [sangue.model.Node],
+) -> Option<sangue.model.Connection> {
+    let from_idx = match sangue.graph.find_node_index(nodes, from_node_id) {
+        .Some(idx) => idx
+        .None => return .None
+    }
+    let target_idx = match sangue.graph.find_node_index(nodes, handle.node_id) {
+        .Some(idx) => idx
+        .None => return .None
+    }
+    if !nodes[from_idx].connectable || !nodes[target_idx].connectable {
+        return .None
+    }
+
+    let is_target = from_type == .Target
+    let source = if is_target { handle.node_id.clone() } else { from_node_id.clone() }
+    let target = if is_target { from_node_id.clone() } else { handle.node_id.clone() }
+    let source_handle = if is_target { handle.id.clone() } else { from_handle_id.clone() }
+    let target_handle = if is_target { from_handle_id.clone() } else { handle.id.clone() }
+
+    let allowed = match connection_mode {
+        .Strict => {
+            (is_target && handle.handle_type == .Source) || (!is_target && handle.handle_type == .Target)
+        }
+        .Loose => {
+            handle.node_id != from_node_id || !same_handle_id(handle.id, from_handle_id)
+        }
+    }
+    if !allowed {
+        return .None
+    }
+
+    .Some(sangue.model.Connection { source, target, source_handle, target_handle })
+}
+
+priv fn same_handle_id(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(left) => match b {
+            .Some(right) => left == right
+            .None => false
+        }
+    }
+}
+
+/// Whether a connection is structurally valid for the current nodes and connection mode.
+pub fn connection_is_allowed(
+    connection: sangue.model.Connection,
+    connection_mode: sangue.model.ConnectionMode,
+    nodes: [sangue.model.Node],
+) -> bool {
+    if connection.source.is_empty() || connection.target.is_empty() {
+        return false
+    }
+    let source_idx = match sangue.graph.find_node_index(nodes, connection.source) {
+        .Some(idx) => idx
+        .None => return false
+    }
+    let target_idx = match sangue.graph.find_node_index(nodes, connection.target) {
+        .Some(idx) => idx
+        .None => return false
+    }
+    if !nodes[source_idx].connectable || !nodes[target_idx].connectable {
+        return false
+    }
+
+    let source_handle = sangue.graph.find_handle(
+        nodes, connection.source, .Source, connection.source_handle, connection_mode,
+    )
+    let target_handle = sangue.graph.find_handle(
+        nodes, connection.target, .Target, connection.target_handle, connection_mode,
+    )
+    match (source_handle, target_handle) {
+        (.Some(sh), .Some(th)) => match connection_mode {
+            .Strict => sh.handle_type == .Source && th.handle_type == .Target
+            .Loose => {
+                if connection.source != connection.target {
+                    true
+                } else {
+                    // Same node: the two ends must not be the same handle.
+                    !(sh.handle_type == th.handle_type && same_handle_id(sh.id, th.id))
+                }
+            }
+        }
+        _ => false
+    }
+}
+
+/// Update an in-progress connection for the current pointer (in flow coordinates).
+pub fn update_connection(
+    state: ConnectionState,
+    nodes: [sangue.model.Node],
+    pointer: sangue.geo.Point,
+    connection_radius: f64,
+    connection_mode: sangue.model.ConnectionMode,
+) -> ConnectionState {
+    match state {
+        .Idle => .Idle
+        .InProgress(c) => {
+            let closest = sangue.graph.get_closest_handle(
+                pointer,
+                connection_radius,
+                nodes,
+                c.from_node_id,
+                c.from_type,
+                c.from_handle_id,
+            )
+            match closest {
+                .Some(handle) => {
+                    match connection_to_handle(
+                        c.from_node_id,
+                        c.from_handle_id,
+                        c.from_type,
+                        handle.clone(),
+                        connection_mode,
+                        nodes,
+                    ) {
+                        .Some(connection) => {
+                            let to = sangue.geo.Point { x: handle.x, y: handle.y }
+                            .InProgress(ConnectionInProgress {
+                                from_node_id: c.from_node_id.clone()
+                                from_handle_id: c.from_handle_id.clone()
+                                from_type: c.from_type
+                                from: c.from
+                                from_position: c.from_position
+                                to
+                                to_handle: .Some(handle.clone())
+                                to_position: .Some(handle.position)
+                                to_node_id: .Some(handle.node_id.clone())
+                                pointer
+                                is_valid: .Some(true)
+                                connection: .Some(connection)
+                            })
+                        }
+                        .None => {
+                            .InProgress(ConnectionInProgress {
+                                from_node_id: c.from_node_id.clone()
+                                from_handle_id: c.from_handle_id.clone()
+                                from_type: c.from_type
+                                from: c.from
+                                from_position: c.from_position
+                                to: pointer
+                                to_handle: .None
+                                to_position: .Some(c.from_position.opposite())
+                                to_node_id: .None
+                                pointer
+                                is_valid: .Some(false)
+                                connection: .None
+                            })
+                        }
+                    }
+                }
+                .None => {
+                    .InProgress(ConnectionInProgress {
+                        from_node_id: c.from_node_id.clone()
+                        from_handle_id: c.from_handle_id.clone()
+                        from_type: c.from_type
+                        from: c.from
+                        from_position: c.from_position
+                        to: pointer
+                        to_handle: .None
+                        to_position: .Some(c.from_position.opposite())
+                        to_node_id: .None
+                        pointer
+                        is_valid: .None
+                        connection: .None
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// End a connection drag, returning the valid connection when ends on a valid handle.
+pub fn finish_connection(
+    state: ConnectionState,
+    nodes: [sangue.model.Node],
+    connection_mode: sangue.model.ConnectionMode,
+) -> Option<sangue.model.Connection> {
+    match state {
+        .Idle => .None
+        .InProgress(c) => {
+            if c.is_valid != .Some(true) {
+                return .None
+            }
+            match c.connection {
+                .Some(connection) => {
+                    if connection_is_allowed(connection.clone(), connection_mode, nodes) {
+                        .Some(connection.clone())
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+        }
+    }
+}
+
+/// Path for the temporary connection line while dragging.
+pub fn connection_line_path(
+    state: ConnectionState,
+    style: sangue.edge_path.EdgeStyle,
+    options: sangue.edge_path.PathOptions,
+) -> Option<sangue.edge_path.EdgePath> {
+    match state {
+        .Idle => .None
+        .InProgress(c) => {
+            let to_position = c.to_position ?? c.from_position.opposite()
+            .Some(sangue.edge_path.edge_path_for(style, sangue.edge_path.EdgePosition {
+                source_x: c.from.x
+                source_y: c.from.y
+                target_x: c.to.x
+                target_y: c.to.y
+                source_position: c.from_position
+                target_position: to_position
+            }, options))
+        }
+    }
+}
+/// Connections attached to a node, optionally filtered by handle type and handle id.
+pub fn connections_for_node(
+    edges: [sangue.model.Edge],
+    node_id: str,
+    handle_type: Option<sangue.model.HandleType>,
+    handle_id: Option<str>,
+) -> Vec<sangue.model.NodeConnection> {
+    let result: Vec<sangue.model.NodeConnection> = []
+    for i in 0..edges.len() {
+        let edge = edges[i]
+        let include = match handle_type {
+            .None => edge.source == node_id || edge.target == node_id,
+            .Some(ht) => match ht {
+                .Source => {
+                    if edge.source != node_id {
+                        false
+                    } else {
+                        match handle_id {
+                            .None => true,
+                            .Some(hid) => handle_matches(edge.source_handle, hid),
+                        }
+                    }
+                }
+                .Target => {
+                    if edge.target != node_id {
+                        false
+                    } else {
+                        match handle_id {
+                            .None => true,
+                            .Some(hid) => handle_matches(edge.target_handle, hid),
+                        }
+                    }
+                }
+            },
+        }
+        if include {
+            result.push(sangue.model.NodeConnection {
+                edge_id: edge.id.clone()
+                source: edge.source.clone()
+                target: edge.target.clone()
+                source_handle: edge.source_handle.clone()
+                target_handle: edge.target_handle.clone()
+            })
+        }
+    }
+    result
+}
+
+priv fn handle_matches(handle: Option<str>, wanted: str) -> bool {
+    match handle {
+        .None => wanted.is_empty(),
+        .Some(v) => v == wanted,
+    }
+}

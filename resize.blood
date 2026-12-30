@@ -1,0 +1,339 @@
+namespace sangue.resize
+
+/// One of the eight resize controls around a node.
+@derive(Copy, Eq) pub enum ControlPosition {
+    TopLeft, TopRight, BottomLeft, BottomRight, Top, Bottom, Left, Right
+}
+
+pub fn ControlPosition.as_str(p: ControlPosition) -> str {
+    match p {
+        .TopLeft => "top-left"
+        .TopRight => "top-right"
+        .BottomLeft => "bottom-left"
+        .BottomRight => "bottom-right"
+        .Top => "top"
+        .Bottom => "bottom"
+        .Left => "left"
+        .Right => "right"
+    }
+}
+
+pub fn ControlPosition.from_str(s: str) -> ControlPosition {
+    if s == "top-left" { .TopLeft }
+    else if s == "top-right" { .TopRight }
+    else if s == "bottom-left" { .BottomLeft }
+    else if s == "top" { .Top }
+    else if s == "bottom" { .Bottom }
+    else if s == "left" { .Left }
+    else if s == "right" { .Right }
+    else { .BottomRight }
+}
+
+/// Which axes a resize control moves and which sides it drags.
+@derive(Copy) pub struct ControlDirection {
+    pub is_horizontal: bool = false
+    pub is_vertical: bool = false
+    pub affects_x: bool = false
+    pub affects_y: bool = false
+}
+
+/// Horizontal-only or vertical-only resizing.
+@derive(Copy, Eq) pub enum ResizeControlDirection { Horizontal, Vertical }
+
+pub fn get_control_direction(control: ControlPosition) -> ControlDirection {
+    match control {
+        .TopLeft => ControlDirection { is_horizontal: true, is_vertical: true, affects_x: true, affects_y: true }
+        .TopRight => ControlDirection { is_horizontal: true, is_vertical: true, affects_x: false, affects_y: true }
+        .BottomLeft => ControlDirection { is_horizontal: true, is_vertical: true, affects_x: true, affects_y: false }
+        .BottomRight => ControlDirection { is_horizontal: true, is_vertical: true, affects_x: false, affects_y: false }
+        .Top => ControlDirection { is_horizontal: false, is_vertical: true, affects_x: false, affects_y: true }
+        .Bottom => ControlDirection { is_horizontal: false, is_vertical: true, affects_x: false, affects_y: false }
+        .Left => ControlDirection { is_horizontal: true, is_vertical: false, affects_x: true, affects_y: false }
+        .Right => ControlDirection { is_horizontal: true, is_vertical: false, affects_x: false, affects_y: false }
+    }
+}
+
+/// Pointer position (snapped values used for resizing).
+@derive(Copy) pub struct ResizePointer {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub x_snapped: f64 = 0.0
+    pub y_snapped: f64 = 0.0
+}
+
+/// Starting values of a resize gesture.
+@derive(Copy) pub struct ResizeStartValues {
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub pointer_x: f64 = 0.0
+    pub pointer_y: f64 = 0.0
+    pub aspect_ratio: f64 = 1.0
+}
+
+/// Minimum and maximum node size.
+@derive(Copy) pub struct ResizeBoundaries {
+    pub min_width: f64 = 0.0
+    pub min_height: f64 = 0.0
+    pub max_width: f64 = std.f64.MAX
+    pub max_height: f64 = std.f64.MAX
+}
+
+pub fn ResizeBoundaries.default() -> ResizeBoundaries { ResizeBoundaries {} }
+
+/// The node size and position after applying a resize step.
+@derive(Copy) pub struct ResizedDimensions {
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+/// Change to a node's size and position. None fields stay unchanged.
+@derive(Copy) pub struct ResizeChange {
+    pub x: Option<f64> = .None
+    pub y: Option<f64> = .None
+    pub width: Option<f64> = .None
+    pub height: Option<f64> = .None
+}
+
+/// Resize direction per axis: 0 = no change, 1 = increase, -1 = decrease.
+pub fn get_resize_direction(
+    width: f64,
+    prev_width: f64,
+    height: f64,
+    prev_height: f64,
+    affects_x: bool,
+    affects_y: bool,
+) -> sangue.geo.Point {
+    let delta_width = width - prev_width
+    let delta_height = height - prev_height
+    let direction_x: f64 = if delta_width > 0.0 { 1.0 } else if delta_width < 0.0 { -1.0 } else { 0.0 }
+    let direction_y: f64 = if delta_height > 0.0 { 1.0 } else if delta_height < 0.0 { -1.0 } else { 0.0 }
+    if delta_width != 0.0 && affects_x {
+        direction_x = -direction_x
+    }
+    if delta_height != 0.0 && affects_y {
+        direction_y = -direction_y
+    }
+    sangue.geo.Point { x: direction_x, y: direction_y }
+}
+
+priv fn get_lower_extent_clamp(lower_extent: f64, lower_bound: f64) -> f64 {
+    std.f64.max(0.0, lower_bound - lower_extent)
+}
+
+priv fn get_upper_extent_clamp(upper_extent: f64, upper_bound: f64) -> f64 {
+    std.f64.max(0.0, upper_extent - upper_bound)
+}
+
+priv fn get_size_clamp(size: f64, min_size: f64, max_size: f64) -> f64 {
+    std.f64.max(0.0, std.f64.max(min_size - size, size - max_size))
+}
+
+priv fn xor(a: bool, b: bool) -> bool { if a { !b } else { b } }
+
+/// Calculates new width, height, x and y of a node after a resize step, accounting for
+/// min/max size, parent extent, child extent and aspect ratio.
+pub fn get_dimensions_after_resize(
+    start: ResizeStartValues,
+    control: ControlDirection,
+    pointer: ResizePointer,
+    boundaries: ResizeBoundaries,
+    keep_aspect_ratio: bool,
+    node_origin: sangue.geo.Point,
+    extent: Option<sangue.geo.Extent>,
+    child_extent: Option<sangue.geo.Extent>,
+) -> ResizedDimensions {
+    let affects_x = control.affects_x
+    let affects_y = control.affects_y
+    let is_horizontal = control.is_horizontal
+    let is_vertical = control.is_vertical
+    let is_diagonal = is_horizontal && is_vertical
+
+    let x_snapped = pointer.x_snapped
+    let y_snapped = pointer.y_snapped
+    let min_width = boundaries.min_width
+    let max_width = boundaries.max_width
+    let min_height = boundaries.min_height
+    let max_height = boundaries.max_height
+
+    let start_x = start.x
+    let start_y = start.y
+    let start_width = start.width
+    let start_height = start.height
+    let aspect_ratio = start.aspect_ratio
+
+    let dist_x = if is_horizontal { (x_snapped - start.pointer_x).floor() } else { 0.0 }
+    let dist_y = if is_vertical { (y_snapped - start.pointer_y).floor() } else { 0.0 }
+
+    let new_width = start_width + (if affects_x { -dist_x } else { dist_x })
+    let new_height = start_height + (if affects_y { -dist_y } else { dist_y })
+
+    let origin_offset_x = -node_origin.x * start_width
+    let origin_offset_y = -node_origin.y * start_height
+
+    let clamp_x = get_size_clamp(new_width, min_width, max_width)
+    let clamp_y = get_size_clamp(new_height, min_height, max_height)
+
+    match extent {
+        .Some(e) => {
+            let x_extent_clamp = 0.0
+            let y_extent_clamp = 0.0
+            if affects_x && dist_x < 0.0 {
+                x_extent_clamp = get_lower_extent_clamp(start_x + dist_x + origin_offset_x, e.min.x)
+            } else if !affects_x && dist_x > 0.0 {
+                x_extent_clamp = get_upper_extent_clamp(start_x + new_width + origin_offset_x, e.max.x)
+            }
+            if affects_y && dist_y < 0.0 {
+                y_extent_clamp = get_lower_extent_clamp(start_y + dist_y + origin_offset_y, e.min.y)
+            } else if !affects_y && dist_y > 0.0 {
+                y_extent_clamp = get_upper_extent_clamp(start_y + new_height + origin_offset_y, e.max.y)
+            }
+            clamp_x = std.f64.max(clamp_x, x_extent_clamp)
+            clamp_y = std.f64.max(clamp_y, y_extent_clamp)
+        }
+        .None => {}
+    }
+
+    match child_extent {
+        .Some(ce) => {
+            let x_extent_clamp = 0.0
+            let y_extent_clamp = 0.0
+            if affects_x && dist_x > 0.0 {
+                x_extent_clamp = get_upper_extent_clamp(start_x + dist_x, ce.min.x)
+            } else if !affects_x && dist_x < 0.0 {
+                x_extent_clamp = get_lower_extent_clamp(start_x + new_width, ce.max.x)
+            }
+            if affects_y && dist_y > 0.0 {
+                y_extent_clamp = get_upper_extent_clamp(start_y + dist_y, ce.min.y)
+            } else if !affects_y && dist_y < 0.0 {
+                y_extent_clamp = get_lower_extent_clamp(start_y + new_height, ce.max.y)
+            }
+            clamp_x = std.f64.max(clamp_x, x_extent_clamp)
+            clamp_y = std.f64.max(clamp_y, y_extent_clamp)
+        }
+        .None => {}
+    }
+
+    if keep_aspect_ratio {
+        if is_horizontal {
+            let aspect_height_clamp = get_size_clamp(new_width / aspect_ratio, min_height, max_height) * aspect_ratio
+            clamp_x = std.f64.max(clamp_x, aspect_height_clamp)
+
+            match extent {
+                .Some(e) => {
+                    let aspect_extent_clamp = if (!affects_x && !affects_y) || (affects_x && !affects_y && is_diagonal) {
+                        get_upper_extent_clamp(start_y + origin_offset_y + new_width / aspect_ratio, e.max.y) * aspect_ratio
+                    } else {
+                        let delta = if affects_x { dist_x } else { -dist_x }
+                        get_lower_extent_clamp(start_y + origin_offset_y + delta / aspect_ratio, e.min.y) * aspect_ratio
+                    }
+                    clamp_x = std.f64.max(clamp_x, aspect_extent_clamp)
+                }
+                .None => {}
+            }
+            match child_extent {
+                .Some(ce) => {
+                    let aspect_extent_clamp = if (!affects_x && !affects_y) || (affects_x && !affects_y && is_diagonal) {
+                        get_lower_extent_clamp(start_y + new_width / aspect_ratio, ce.max.y) * aspect_ratio
+                    } else {
+                        let delta = if affects_x { dist_x } else { -dist_x }
+                        get_upper_extent_clamp(start_y + delta / aspect_ratio, ce.min.y) * aspect_ratio
+                    }
+                    clamp_x = std.f64.max(clamp_x, aspect_extent_clamp)
+                }
+                .None => {}
+            }
+        }
+
+        if is_vertical {
+            let aspect_width_clamp = get_size_clamp(new_height * aspect_ratio, min_width, max_width) / aspect_ratio
+            clamp_y = std.f64.max(clamp_y, aspect_width_clamp)
+
+            match extent {
+                .Some(e) => {
+                    let aspect_extent_clamp = if (!affects_x && !affects_y) || (affects_y && !affects_x && is_diagonal) {
+                        get_upper_extent_clamp(start_x + new_height * aspect_ratio + origin_offset_x, e.max.x) / aspect_ratio
+                    } else {
+                        let delta = if affects_y { dist_y } else { -dist_y }
+                        get_lower_extent_clamp(start_x + delta * aspect_ratio + origin_offset_x, e.min.x) / aspect_ratio
+                    }
+                    clamp_y = std.f64.max(clamp_y, aspect_extent_clamp)
+                }
+                .None => {}
+            }
+            match child_extent {
+                .Some(ce) => {
+                    let aspect_extent_clamp = if (!affects_x && !affects_y) || (affects_y && !affects_x && is_diagonal) {
+                        get_lower_extent_clamp(start_x + new_height * aspect_ratio, ce.max.x) / aspect_ratio
+                    } else {
+                        let delta = if affects_y { dist_y } else { -dist_y }
+                        get_upper_extent_clamp(start_x + delta * aspect_ratio, ce.min.x) / aspect_ratio
+                    }
+                    clamp_y = std.f64.max(clamp_y, aspect_extent_clamp)
+                }
+                .None => {}
+            }
+        }
+    }
+
+    dist_y = dist_y + (if dist_y < 0.0 { clamp_y } else { -clamp_y })
+    dist_x = dist_x + (if dist_x < 0.0 { clamp_x } else { -clamp_x })
+
+    if keep_aspect_ratio {
+        if is_diagonal {
+            if new_width > new_height * aspect_ratio {
+                dist_y = (if xor(affects_x, affects_y) { -dist_x } else { dist_x }) / aspect_ratio
+            } else {
+                dist_x = (if xor(affects_x, affects_y) { -dist_y } else { dist_y }) * aspect_ratio
+            }
+        } else {
+            if is_horizontal {
+                dist_y = dist_x / aspect_ratio
+                affects_y = affects_x
+            } else {
+                dist_x = dist_y * aspect_ratio
+                affects_x = affects_y
+            }
+        }
+    }
+
+    let x = if affects_x { start_x + dist_x } else { start_x }
+    let y = if affects_y { start_y + dist_y } else { start_y }
+
+    ResizedDimensions {
+        width: start_width + (if affects_x { -dist_x } else { dist_x })
+        height: start_height + (if affects_y { -dist_y } else { dist_y })
+        x: node_origin.x * dist_x * (if !affects_x { 1.0 } else { -1.0 }) + x
+        y: node_origin.y * dist_y * (if !affects_y { 1.0 } else { -1.0 }) + y
+    }
+}
+
+/// Bounds a child occupies relative to a resized parent, used to limit shrinking.
+pub fn node_to_child_extent(
+    child_absolute: sangue.geo.Point,
+    child_dimensions: sangue.geo.Dimensions,
+    parent_absolute: sangue.geo.Point,
+    parent_position: sangue.geo.Point,
+) -> sangue.geo.Extent {
+    let x = parent_position.x + child_absolute.x - parent_absolute.x
+    let y = parent_position.y + child_absolute.y - parent_absolute.y
+    sangue.geo.Extent {
+        min: sangue.geo.Point { x, y }
+        max: sangue.geo.Point { x: x + child_dimensions.width, y: y + child_dimensions.height }
+    }
+}
+
+/// Changes that store a completed resize on a node.
+pub fn resize_changes(node_id: str, result: ResizedDimensions) -> Vec<sangue.changes.NodeChange> {
+    let changes: Vec<sangue.changes.NodeChange> = []
+    changes.push(sangue.changes.node_position_change(node_id.clone(), sangue.geo.Point { x: result.x, y: result.y }))
+    changes.push(sangue.changes.node_dimension_attributes_change(
+        node_id.clone(),
+        sangue.geo.Dimensions { width: result.width, height: result.height },
+        .Both,
+    ))
+    changes
+}

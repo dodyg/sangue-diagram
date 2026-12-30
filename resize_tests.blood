@@ -1,0 +1,224 @@
+namespace sangue.resize
+
+priv fn start() -> ResizeStartValues {
+    ResizeStartValues {
+        width: 100.0
+        height: 50.0
+        x: 0.0
+        y: 0.0
+        pointer_x: 0.0
+        pointer_y: 0.0
+        aspect_ratio: 2.0
+    }
+}
+
+priv fn pointer(x: f64, y: f64) -> ResizePointer {
+    ResizePointer { x, y, x_snapped: x, y_snapped: y }
+}
+
+test "control directions" {
+    let br = get_control_direction(.BottomRight)
+    assert br.is_horizontal && br.is_vertical
+    assert !br.affects_x && !br.affects_y
+
+    let tl = get_control_direction(.TopLeft)
+    assert tl.affects_x && tl.affects_y
+
+    let top = get_control_direction(.Top)
+    assert !top.is_horizontal && top.is_vertical
+    assert !top.affects_x && top.affects_y
+
+    let left = get_control_direction(.Left)
+    assert left.is_horizontal && !left.is_vertical
+    assert left.affects_x && !left.affects_y
+
+    assert ControlPosition.from_str("top-left") == .TopLeft
+    assert ControlPosition.from_str("bottom") == .Bottom
+    assert ControlPosition.from_str("bottom-right").as_str() == "bottom-right"
+}
+
+test "resize direction inverts for left and top controls" {
+    let right = get_resize_direction(120.0, 100.0, 50.0, 50.0, false, false)
+    assert right.x == 1.0 && right.y == 0.0
+    let left = get_resize_direction(120.0, 100.0, 50.0, 50.0, true, false)
+    assert left.x == -1.0 && left.y == 0.0
+    let up = get_resize_direction(100.0, 100.0, 40.0, 50.0, false, true)
+    assert up.x == 0.0 && up.y == 1.0
+}
+
+test "resize bottom-right grows width and height" {
+    let res = get_dimensions_after_resize(
+        start(),
+        get_control_direction(.BottomRight),
+        pointer(30.0, 20.0),
+        ResizeBoundaries.default(),
+        false,
+        sangue.geo.Point {},
+        .None,
+        .None,
+    )
+    assert res.width == 130.0
+    assert res.height == 70.0
+    assert res.x == 0.0
+    assert res.y == 0.0
+}
+
+test "resize top-left moves the origin" {
+    let res = get_dimensions_after_resize(
+        start(),
+        get_control_direction(.TopLeft),
+        pointer(30.0, 20.0),
+        ResizeBoundaries.default(),
+        false,
+        sangue.geo.Point {},
+        .None,
+        .None,
+    )
+    assert res.width == 70.0
+    assert res.height == 30.0
+    assert res.x == 30.0
+    assert res.y == 20.0
+}
+
+test "min and max size clamp the resize" {
+    let boundaries = ResizeBoundaries { min_width: 50.0, min_height: 10.0, max_width: 150.0, max_height: 100.0 }
+    let small = get_dimensions_after_resize(
+        start(),
+        get_control_direction(.BottomRight),
+        pointer(-80.0, -40.0),
+        boundaries,
+        false,
+        sangue.geo.Point {},
+        .None,
+        .None,
+    )
+    assert small.width == 50.0
+    assert small.height == 10.0
+
+    let large = get_dimensions_after_resize(
+        start(),
+        get_control_direction(.BottomRight),
+        pointer(200.0, 200.0),
+        boundaries,
+        false,
+        sangue.geo.Point {},
+        .None,
+        .None,
+    )
+    assert large.width == 150.0
+    assert large.height == 100.0
+}
+
+test "aspect ratio keeps proportions" {
+    let res = get_dimensions_after_resize(
+        start(),
+        get_control_direction(.BottomRight),
+        pointer(30.0, 0.0),
+        ResizeBoundaries.default(),
+        true,
+        sangue.geo.Point {},
+        .None,
+        .None,
+    )
+    assert res.width == 130.0
+    assert res.height == 65.0
+    assert res.width / res.height == 2.0
+}
+
+test "extent clamps growth beyond the parent box" {
+    let extent = sangue.geo.Extent {
+        min: sangue.geo.Point { x: 0.0, y: 0.0 }
+        max: sangue.geo.Point { x: 150.0, y: 150.0 }
+    }
+    let res = get_dimensions_after_resize(
+        start(),
+        get_control_direction(.BottomRight),
+        pointer(100.0, 100.0),
+        ResizeBoundaries.default(),
+        false,
+        sangue.geo.Point {},
+        .Some(extent),
+        .None,
+    )
+    assert res.width == 150.0
+    assert res.height == 150.0
+    assert res.x == 0.0
+    assert res.y == 0.0
+}
+
+test "child extent prevents shrinking over children" {
+    let child_extent = sangue.geo.Extent {
+        min: sangue.geo.Point { x: 0.0, y: 0.0 }
+        max: sangue.geo.Point { x: 80.0, y: 40.0 }
+    }
+    let res = get_dimensions_after_resize(
+        start(),
+        get_control_direction(.BottomRight),
+        pointer(-60.0, 0.0),
+        ResizeBoundaries.default(),
+        false,
+        sangue.geo.Point {},
+        .None,
+        .Some(child_extent),
+    )
+    assert res.width == 80.0
+    assert res.height == 50.0
+}
+
+test "node origin offsets resize position" {
+    let origin = sangue.geo.Point { x: 0.5, y: 0.5 }
+    let start_values = ResizeStartValues {
+        width: 100.0
+        height: 50.0
+        x: 0.0
+        y: 0.0
+        pointer_x: 0.0
+        pointer_y: 0.0
+        aspect_ratio: 2.0
+    }
+    let res = get_dimensions_after_resize(
+        start_values,
+        get_control_direction(.BottomRight),
+        pointer(20.0, 10.0),
+        ResizeBoundaries.default(),
+        false,
+        origin,
+        .None,
+        .None,
+    )
+    assert res.width == 120.0
+    assert res.height == 60.0
+    // growing from the bottom-right shifts the centered position by half the delta
+    assert res.x == 10.0
+    assert res.y == 5.0
+}
+
+test "child extent helper and resize changes" {
+    let extent = node_to_child_extent(
+        sangue.geo.Point { x: 110.0, y: 120.0 },
+        sangue.geo.Dimensions { width: 20.0, height: 10.0 },
+        sangue.geo.Point { x: 100.0, y: 100.0 },
+        sangue.geo.Point { x: 100.0, y: 100.0 },
+    )
+    assert extent.min.x == 110.0
+    assert extent.max.x == 130.0
+    assert extent.max.y == 130.0
+
+    let nodes: Vec<sangue.model.Node> = []
+    nodes.push(sangue.model.Node {
+        id: "a"
+        position: sangue.geo.Point {}
+        width: 100.0
+        height: 50.0
+    })
+    let changes = resize_changes("a", ResizedDimensions { width: 150.0, height: 75.0, x: 10.0, y: 20.0 })
+    let nodes = sangue.changes.apply_node_changes(move nodes, changes)
+    assert nodes[0].position.x == 10.0
+    assert nodes[0].position.y == 20.0
+    assert nodes[0].width == 150.0
+    assert nodes[0].height == 75.0
+    match nodes[0].measured_width {
+        .Some(v) => assert v == 150.0
+        .None => assert false
+    }
+}

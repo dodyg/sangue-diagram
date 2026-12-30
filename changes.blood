@@ -1,0 +1,643 @@
+namespace sangue.changes
+
+/// Which node sizes a dimension change also writes to the declared width/height.
+@derive(Copy, Eq) pub enum SetAttributes { None, Both, Width, Height }
+
+/// How an update change modifies the parent id.
+pub enum ParentPatch { Unchanged, Clear, Set(str) }
+
+/// Partial update of a node, mirroring xyflow's `update` change item.
+pub struct NodePatch {
+    pub label: Option<str> = .None
+    pub position: Option<sangue.geo.Point> = .None
+    pub width: Option<f64> = .None
+    pub height: Option<f64> = .None
+    pub hidden: Option<bool> = .None
+    pub selected: Option<bool> = .None
+    pub dragging: Option<bool> = .None
+    pub draggable: Option<bool> = .None
+    pub selectable: Option<bool> = .None
+    pub connectable: Option<bool> = .None
+    pub deletable: Option<bool> = .None
+    pub z_index: Option<i64> = .None
+    pub parent_id: ParentPatch = .Unchanged
+}
+
+pub fn NodePatch.default() -> NodePatch { NodePatch {} }
+
+pub fn NodePatch.with_label(move p: NodePatch, move label: str) -> NodePatch {
+    p.label = .Some(label)
+    p
+}
+
+pub fn NodePatch.with_position(move p: NodePatch, position: sangue.geo.Point) -> NodePatch {
+    p.position = .Some(position)
+    p
+}
+
+/// Partial update of an edge.
+pub struct EdgePatch {
+    pub label: Option<str> = .None
+    pub selected: Option<bool> = .None
+    pub animated: Option<bool> = .None
+    pub hidden: Option<bool> = .None
+    pub deletable: Option<bool> = .None
+    pub selectable: Option<bool> = .None
+    pub z_index: Option<i64> = .None
+    pub edge_style: Option<sangue.edge_path.EdgeStyle> = .None
+    pub path_options: Option<sangue.edge_path.PathOptions> = .None
+    pub marker_start: Option<sangue.model.EdgeMarker> = .None
+    pub marker_end: Option<sangue.model.EdgeMarker> = .None
+    pub interaction_width: Option<f64> = .None
+}
+
+pub fn EdgePatch.default() -> EdgePatch { EdgePatch {} }
+
+/// Changes accepted by `apply_node_changes`, mirroring xyflow's NodeChange union.
+pub enum NodeChange {
+    Select { id: str, selected: bool }
+    Position {
+        id: str
+        position: Option<sangue.geo.Point>
+        position_absolute: Option<sangue.geo.Point>
+        dragging: Option<bool>
+    }
+    Dimensions {
+        id: str
+        dimensions: Option<sangue.geo.Dimensions>
+        resizing: Option<bool>
+        set_attributes: SetAttributes
+    }
+    Remove { id: str }
+    Add { item: sangue.model.Node, index: Option<u64> }
+    Replace { item: sangue.model.Node }
+    Update { id: str, patch: NodePatch }
+    Data { id: str, label: str }
+}
+
+/// Changes accepted by `apply_edge_changes`, mirroring xyflow's EdgeChange union.
+pub enum EdgeChange {
+    Select { id: str, selected: bool }
+    Remove { id: str }
+    Add { item: sangue.model.Edge, index: Option<u64> }
+    Replace { item: sangue.model.Edge }
+    Update { id: str, patch: EdgePatch }
+    Data { id: str, label: str }
+}
+
+pub fn node_select_change(move id: str, selected: bool) -> NodeChange {
+    NodeChange.Select { id, selected }
+}
+
+pub fn node_position_change(move id: str, position: sangue.geo.Point) -> NodeChange {
+    NodeChange.Position { id, position: .Some(position), position_absolute: .None, dragging: .None }
+}
+
+pub fn node_drag_change(
+    move id: str,
+    position: sangue.geo.Point,
+    dragging: bool,
+) -> NodeChange {
+    NodeChange.Position { id, position: .Some(position), position_absolute: .None, dragging: .Some(dragging) }
+}
+
+pub fn node_dimension_change(move id: str, dimensions: sangue.geo.Dimensions) -> NodeChange {
+    NodeChange.Dimensions { id, dimensions: .Some(dimensions), resizing: .None, set_attributes: .None }
+}
+
+pub fn node_dimension_attributes_change(
+    move id: str,
+    dimensions: sangue.geo.Dimensions,
+    set_attributes: SetAttributes,
+) -> NodeChange {
+    NodeChange.Dimensions { id, dimensions: .Some(dimensions), resizing: .None, set_attributes }
+}
+
+pub fn node_resizing_change(move id: str, resizing: bool) -> NodeChange {
+    NodeChange.Dimensions { id, dimensions: .None, resizing: .Some(resizing), set_attributes: .None }
+}
+
+pub fn node_remove_change(move id: str) -> NodeChange {
+    NodeChange.Remove { id }
+}
+
+pub fn node_add_change(move item: sangue.model.Node) -> NodeChange {
+    NodeChange.Add { item, index: .None }
+}
+
+pub fn node_replace_change(move item: sangue.model.Node) -> NodeChange {
+    NodeChange.Replace { item }
+}
+
+pub fn node_update_change(move id: str, move patch: NodePatch) -> NodeChange {
+    NodeChange.Update { id, patch }
+}
+
+pub fn node_data_change(move id: str, move label: str) -> NodeChange {
+    NodeChange.Data { id, label }
+}
+
+pub fn edge_select_change(move id: str, selected: bool) -> EdgeChange {
+    EdgeChange.Select { id, selected }
+}
+
+pub fn edge_remove_change(move id: str) -> EdgeChange {
+    EdgeChange.Remove { id }
+}
+
+pub fn edge_add_change(move item: sangue.model.Edge) -> EdgeChange {
+    EdgeChange.Add { item, index: .None }
+}
+
+pub fn edge_replace_change(move item: sangue.model.Edge) -> EdgeChange {
+    EdgeChange.Replace { item }
+}
+
+pub fn edge_update_change(move id: str, move patch: EdgePatch) -> EdgeChange {
+    EdgeChange.Update { id, patch }
+}
+
+pub fn edge_data_change(move id: str, move label: str) -> EdgeChange {
+    EdgeChange.Data { id, label }
+}
+
+priv fn apply_node_patch(mut node: sangue.model.Node, move patch: NodePatch) {
+    let NodePatch {
+        label, position, width, height, hidden, selected, dragging, draggable,
+        selectable, connectable, deletable, z_index, parent_id
+    } = move patch
+    match move label { .Some(v) => { node.label = v }, .None => {} }
+    if position is .Some(v) { node.position = v }
+    if width is .Some(v) { node.width = v }
+    if height is .Some(v) { node.height = v }
+    if hidden is .Some(v) { node.hidden = v }
+    if selected is .Some(v) { node.selected = v }
+    if dragging is .Some(v) { node.dragging = v }
+    if draggable is .Some(v) { node.draggable = v }
+    if selectable is .Some(v) { node.selectable = v }
+    if connectable is .Some(v) { node.connectable = v }
+    if deletable is .Some(v) { node.deletable = v }
+    if z_index is .Some(v) { node.z_index = v }
+    match move parent_id {
+        .Unchanged => {}
+        .Clear => { node.parent_id = .None }
+        .Set(parent_id) => { node.parent_id = .Some(parent_id) }
+    }
+}
+
+priv fn apply_edge_patch(mut edge: sangue.model.Edge, move patch: EdgePatch) {
+    let EdgePatch {
+        label, selected, animated, hidden, deletable, selectable, z_index, edge_style,
+        path_options, marker_start, marker_end, interaction_width
+    } = move patch
+    match move label { .Some(v) => { edge.label = v }, .None => {} }
+    if selected is .Some(v) { edge.selected = v }
+    if animated is .Some(v) { edge.animated = v }
+    if hidden is .Some(v) { edge.hidden = v }
+    if deletable is .Some(v) { edge.deletable = v }
+    if selectable is .Some(v) { edge.selectable = v }
+    if z_index is .Some(v) { edge.z_index = v }
+    if edge_style is .Some(v) { edge.edge_style = v }
+    if path_options is .Some(v) { edge.path_options = v }
+    match move marker_start { .Some(v) => { edge.marker_start = .Some(v) }, .None => {} }
+    match move marker_end { .Some(v) => { edge.marker_end = .Some(v) }, .None => {} }
+    if interaction_width is .Some(v) { edge.interaction_width = v }
+}
+
+/// Apply all changes that target one node; None means the node was removed.
+priv fn apply_node_changes_to_one(
+    move node: sangue.model.Node,
+    changes: [NodeChange],
+) -> Option<sangue.model.Node> {
+    for i in 0..changes.len() {
+        match changes[i].clone() {
+            .Add { .. } => {}
+            .Replace { item } => {
+                if item.id == node.id {
+                    node = item
+                }
+            }
+            .Remove { id } => {
+                if id == node.id {
+                    return .None
+                }
+            }
+            .Select { id, selected } => {
+                if id == node.id { node.selected = selected }
+            }
+            .Position { id, position, position_absolute, dragging } => {
+                if id == node.id {
+                    if position is .Some(p) { node.position = p }
+                    if position_absolute is .Some(p) {
+                        node.position_absolute = p
+                        node.internals_valid = true
+                    }
+                    if dragging is .Some(d) { node.dragging = d }
+                }
+            }
+            .Dimensions { id, dimensions, resizing, set_attributes } => {
+                if id == node.id {
+                    if dimensions is .Some(d) {
+                        node.measured_width = .Some(d.width)
+                        node.measured_height = .Some(d.height)
+                        if set_attributes == .Both || set_attributes == .Width { node.width = d.width }
+                        if set_attributes == .Both || set_attributes == .Height { node.height = d.height }
+                    }
+                    if resizing is .Some(r) { node.resizing = r }
+                }
+            }
+            .Update { id, patch } => {
+                if id == node.id { apply_node_patch(mut node, move patch) }
+            }
+            .Data { id, label } => {
+                if id == node.id { node.label = label }
+            }
+        }
+    }
+    .Some(node)
+}
+
+priv fn apply_edge_changes_to_one(
+    move edge: sangue.model.Edge,
+    changes: [EdgeChange],
+) -> Option<sangue.model.Edge> {
+    for i in 0..changes.len() {
+        match changes[i].clone() {
+            .Add { .. } => {}
+            .Replace { item } => {
+                if item.id == edge.id {
+                    edge = item
+                }
+            }
+            .Remove { id } => {
+                if id == edge.id {
+                    return .None
+                }
+            }
+            .Select { id, selected } => {
+                if id == edge.id { edge.selected = selected }
+            }
+            .Update { id, patch } => {
+                if id == edge.id { apply_edge_patch(mut edge, move patch) }
+            }
+            .Data { id, label } => {
+                if id == edge.id { edge.label = label }
+            }
+        }
+    }
+    .Some(edge)
+}
+
+priv fn contains_str(items: [str], value: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == value {
+            return true
+        }
+    }
+    false
+}
+
+priv fn filter_out(items: Vec<str>, value: str) -> Vec<str> {
+    let result: Vec<str> = []
+    for i in 0..items.len() {
+        if items[i] != value {
+            result.push(items[i].clone())
+        }
+    }
+    result
+}
+
+/// Apply a batch of node changes, mirroring xyflow's applyNodeChanges.
+pub fn apply_node_changes(
+    move nodes: Vec<sangue.model.Node>,
+    changes: [NodeChange],
+) -> Vec<sangue.model.Node> {
+    // Added elements, one per id, in first-add order (like a Map).
+    let added: Vec<sangue.model.Node> = []
+    for i in 0..changes.len() {
+        match changes[i].clone() {
+            .Add { item, .. } => {
+                let found: Option<u64> = .None
+                for j in 0..added.len() {
+                    if added[j].id == item.id {
+                        found = .Some(j)
+                    }
+                }
+                if found is .Some(idx) {
+                    added[idx] = item
+                } else {
+                    added.push(item)
+                }
+            }
+            _ => {}
+        }
+    }
+    let added_ids: Vec<str> = []
+    for i in 0..added.len() {
+        if !contains_str(added_ids, added[i].id) {
+            added_ids.push(added[i].id.clone())
+        }
+    }
+
+    let result: Vec<sangue.model.Node> = []
+    for node in move nodes {
+        let id = node.id.clone()
+        match apply_node_changes_to_one(move node, changes) {
+            .Some(updated) => result.push(updated)
+            .None => {}
+        }
+        added_ids = filter_out(added_ids, id)
+    }
+
+    for i in 0..added.len() {
+        let item = added[i].clone()
+        if !contains_str(added_ids, item.id) {
+            continue
+        }
+        match apply_node_changes_to_one(move item, changes) {
+            .Some(updated) => result.push(updated)
+            .None => {}
+        }
+        added_ids = filter_out(added_ids, added[i].id)
+    }
+
+    result
+}
+
+/// Apply a batch of edge changes, mirroring xyflow's applyEdgeChanges.
+pub fn apply_edge_changes(
+    move edges: Vec<sangue.model.Edge>,
+    changes: [EdgeChange],
+) -> Vec<sangue.model.Edge> {
+    let added: Vec<sangue.model.Edge> = []
+    for i in 0..changes.len() {
+        match changes[i].clone() {
+            .Add { item, .. } => {
+                let found: Option<u64> = .None
+                for j in 0..added.len() {
+                    if added[j].id == item.id {
+                        found = .Some(j)
+                    }
+                }
+                if found is .Some(idx) {
+                    added[idx] = item
+                } else {
+                    added.push(item)
+                }
+            }
+            _ => {}
+        }
+    }
+    let added_ids: Vec<str> = []
+    for i in 0..added.len() {
+        if !contains_str(added_ids, added[i].id) {
+            added_ids.push(added[i].id.clone())
+        }
+    }
+
+    let result: Vec<sangue.model.Edge> = []
+    for edge in move edges {
+        let id = edge.id.clone()
+        match apply_edge_changes_to_one(move edge, changes) {
+            .Some(updated) => result.push(updated)
+            .None => {}
+        }
+        added_ids = filter_out(added_ids, id)
+    }
+
+    for i in 0..added.len() {
+        let item = added[i].clone()
+        if !contains_str(added_ids, item.id) {
+            continue
+        }
+        match apply_edge_changes_to_one(move item, changes) {
+            .Some(updated) => result.push(updated)
+            .None => {}
+        }
+        added_ids = filter_out(added_ids, added[i].id)
+    }
+
+    result
+}
+
+/// Selection changes that make the selected set exactly `selected_ids`.
+pub fn node_selection_changes(nodes: [sangue.model.Node], selected_ids: [str]) -> Vec<NodeChange> {
+    let changes: Vec<NodeChange> = []
+    for i in 0..nodes.len() {
+        let will_be_selected = contains_str(selected_ids, nodes[i].id)
+        if nodes[i].selected != will_be_selected {
+            changes.push(NodeChange.Select { id: nodes[i].id.clone(), selected: will_be_selected })
+        }
+    }
+    changes
+}
+
+/// Selection changes that deselect every currently selected node.
+pub fn node_deselection_changes(nodes: [sangue.model.Node]) -> Vec<NodeChange> {
+    let changes: Vec<NodeChange> = []
+    for i in 0..nodes.len() {
+        if nodes[i].selected {
+            changes.push(NodeChange.Select { id: nodes[i].id.clone(), selected: false })
+        }
+    }
+    changes
+}
+
+/// Selection changes that deselect only the listed nodes.
+pub fn node_deselection_changes_for(nodes: [sangue.model.Node], deselected_ids: [str]) -> Vec<NodeChange> {
+    let changes: Vec<NodeChange> = []
+    for i in 0..nodes.len() {
+        if nodes[i].selected && contains_str(deselected_ids, nodes[i].id) {
+            changes.push(NodeChange.Select { id: nodes[i].id.clone(), selected: false })
+        }
+    }
+    changes
+}
+
+pub fn edge_selection_changes(edges: [sangue.model.Edge], selected_ids: [str]) -> Vec<EdgeChange> {
+    let changes: Vec<EdgeChange> = []
+    for i in 0..edges.len() {
+        let will_be_selected = contains_str(selected_ids, edges[i].id)
+        if edges[i].selected != will_be_selected {
+            changes.push(EdgeChange.Select { id: edges[i].id.clone(), selected: will_be_selected })
+        }
+    }
+    changes
+}
+
+pub fn edge_deselection_changes(edges: [sangue.model.Edge]) -> Vec<EdgeChange> {
+    let changes: Vec<EdgeChange> = []
+    for i in 0..edges.len() {
+        if edges[i].selected {
+            changes.push(EdgeChange.Select { id: edges[i].id.clone(), selected: false })
+        }
+    }
+    changes
+}
+
+/// A queue of node changes that can be applied together, like xyflow's NodeChangeset.
+pub struct NodeChangeset {
+    pub changes: Vec<NodeChange>
+}
+
+pub fn NodeChangeset.new() -> NodeChangeset { NodeChangeset { changes: [] } }
+
+pub fn NodeChangeset.push(mut c: NodeChangeset, move change: NodeChange) {
+    c.changes.push(change)
+}
+
+pub fn NodeChangeset.len(c: NodeChangeset) -> u64 { c.changes.len() }
+
+pub fn NodeChangeset.is_empty(c: NodeChangeset) -> bool { c.changes.len() == 0 }
+
+pub fn NodeChangeset.clear(mut c: NodeChangeset) {
+    c.changes.clear()
+}
+
+pub fn NodeChangeset.apply_to(c: NodeChangeset, move nodes: Vec<sangue.model.Node>) -> Vec<sangue.model.Node> {
+    apply_node_changes(move nodes, c.changes)
+}
+
+/// A queue of edge changes that can be applied together, like xyflow's EdgeChangeset.
+pub struct EdgeChangeset {
+    pub changes: Vec<EdgeChange>
+}
+
+pub fn EdgeChangeset.new() -> EdgeChangeset { EdgeChangeset { changes: [] } }
+
+pub fn EdgeChangeset.push(mut c: EdgeChangeset, move change: EdgeChange) {
+    c.changes.push(change)
+}
+
+pub fn EdgeChangeset.len(c: EdgeChangeset) -> u64 { c.changes.len() }
+
+pub fn EdgeChangeset.is_empty(c: EdgeChangeset) -> bool { c.changes.len() == 0 }
+
+pub fn EdgeChangeset.clear(mut c: EdgeChangeset) {
+    c.changes.clear()
+}
+
+pub fn EdgeChangeset.apply_to(c: EdgeChangeset, move edges: Vec<sangue.model.Edge>) -> Vec<sangue.model.Edge> {
+    apply_edge_changes(move edges, c.changes)
+}
+
+/// A child node whose bounds should expand its parent.
+pub struct ExpandParentChild {
+    pub id: str
+    pub parent_id: str
+    pub rect: sangue.geo.Rect
+}
+
+/// Generate position and dimension changes that grow parents around their children.
+pub fn handle_expand_parent(
+    children: [ExpandParentChild],
+    nodes: [sangue.model.Node],
+    node_origin: sangue.geo.Point,
+) -> Vec<NodeChange> {
+    let changes: Vec<NodeChange> = []
+
+    let parent_ids: Vec<str> = []
+    let parent_indices: Vec<u64> = []
+    let expanded_rects: Vec<sangue.geo.Rect> = []
+
+    for i in 0..children.len() {
+        let child = children[i]
+        let parent_idx = match sangue.graph.find_node_index(nodes, child.parent_id) {
+            .Some(idx) => idx
+            .None => continue
+        }
+        let parent_rect = sangue.graph.node_to_rect(nodes[parent_idx], node_origin)
+        let existing: Option<u64> = .None
+        for j in 0..parent_ids.len() {
+            if parent_ids[j] == child.parent_id {
+                existing = .Some(j)
+            }
+        }
+        match existing {
+            .Some(e) => {
+                expanded_rects[e] = sangue.geo.bounds_of_rects(expanded_rects[e], child.rect)
+            }
+            .None => {
+                parent_ids.push(child.parent_id.clone())
+                parent_indices.push(parent_idx)
+                expanded_rects.push(sangue.geo.bounds_of_rects(parent_rect, child.rect))
+            }
+        }
+    }
+
+    for i in 0..parent_indices.len() {
+        let parent_idx = parent_indices[i]
+        let parent_id = parent_ids[i].clone()
+        let expanded = expanded_rects[i]
+        let parent = nodes[parent_idx]
+        let position_absolute = parent.position_absolute
+        let dimensions = sangue.graph.node_dimensions(parent)
+        let origin = parent.origin ?? node_origin
+
+        let x_change = if expanded.x < position_absolute.x {
+            (position_absolute.x - expanded.x).abs().round()
+        } else {
+            0.0
+        }
+        let y_change = if expanded.y < position_absolute.y {
+            (position_absolute.y - expanded.y).abs().round()
+        } else {
+            0.0
+        }
+        let new_width = std.f64.max(dimensions.width, expanded.width.round())
+        let new_height = std.f64.max(dimensions.height, expanded.height.round())
+        let width_change = (new_width - dimensions.width) * origin.x
+        let height_change = (new_height - dimensions.height) * origin.y
+
+        if x_change > 0.0 || y_change > 0.0 || width_change != 0.0 || height_change != 0.0 {
+            changes.push(NodeChange.Position {
+                id: parent_id.clone()
+                position: .Some(sangue.geo.Point {
+                    x: parent.position.x - x_change + width_change
+                    y: parent.position.y - y_change + height_change
+                })
+                position_absolute: .None
+                dragging: .None
+            })
+
+            // Move the other children in the opposite direction so they keep their visual position.
+            for j in 0..nodes.len() {
+                let child_node = nodes[j]
+                if child_node.parent_id is .Some(pid) {
+                    if pid == parent_id {
+                        let is_expanding_child = false
+                        for k in 0..children.len() {
+                            if children[k].id == child_node.id {
+                                is_expanding_child = true
+                            }
+                        }
+                        if !is_expanding_child {
+                            changes.push(NodeChange.Position {
+                                id: child_node.id.clone()
+                                position: .Some(sangue.geo.Point {
+                                    x: child_node.position.x + x_change
+                                    y: child_node.position.y + y_change
+                                })
+                                position_absolute: .None
+                                dragging: .None
+                            })
+                        }
+                    }
+                }
+            }
+        }
+
+        if dimensions.width < expanded.width || dimensions.height < expanded.height || x_change > 0.0 || y_change > 0.0 {
+            let final_width = new_width + (if x_change > 0.0 { origin.x * x_change - width_change } else { 0.0 })
+            let final_height = new_height + (if y_change > 0.0 { origin.y * y_change - height_change } else { 0.0 })
+            changes.push(NodeChange.Dimensions {
+                id: parent_id
+                dimensions: .Some(sangue.geo.Dimensions { width: final_width, height: final_height })
+                resizing: .None
+                set_attributes: .Both
+            })
+        }
+    }
+
+    changes
+}

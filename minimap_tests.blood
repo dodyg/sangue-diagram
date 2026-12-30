@@ -1,0 +1,115 @@
+namespace sangue.minimap
+
+priv fn nodes() -> Vec<sangue.model.Node> {
+    let nodes: Vec<sangue.model.Node> = []
+    nodes.push(sangue.model.Node {
+        id: "a"
+        position: sangue.geo.Point {}
+        width: 100.0
+        height: 40.0
+    })
+    nodes.push(sangue.model.Node {
+        id: "b"
+        position: sangue.geo.Point { x: 200.0, y: 100.0 }
+        width: 50.0
+        height: 50.0
+    })
+    sangue.graph.update_internals(mut nodes, sangue.graph.InternalsOptions.default())
+    nodes
+}
+
+priv fn approx(a: f64, b: f64) -> bool { (a - b).abs() < 0.000001 }
+
+test "minimap geometry encloses nodes and viewport" {
+    let ns = nodes()
+    let g = minimap_geometry(ns, sangue.geo.Viewport.identity(), 400.0, 300.0, MinimapOptions.default())
+    assert g.bounding_rect.x == 0.0
+    assert g.bounding_rect.y == 0.0
+    assert g.bounding_rect.width == 400.0
+    assert g.bounding_rect.height == 300.0
+    assert g.view_scale == 2.0
+    assert g.offset == 10.0
+    assert g.x == -10.0
+    assert g.y == -10.0
+    assert g.width == 420.0
+    assert g.height == 320.0
+    assert minimap_view_box(g) == "-10.0 -10.0 420.0 320.0"
+
+    // panned viewport: bounds grow to include both nodes and the visible area
+    let panned = minimap_geometry(
+        ns,
+        sangue.geo.Viewport { x: -200.0, y: -150.0, zoom: 1.0 },
+        400.0,
+        300.0,
+        MinimapOptions.default(),
+    )
+    assert panned.view_bounds.x == 200.0
+    assert panned.bounding_rect.x == 0.0
+    assert panned.bounding_rect.width == 600.0
+    assert panned.bounding_rect.height == 450.0
+    assert panned.view_scale == 3.0
+    assert panned.offset == 15.0
+    assert panned.x == -15.0
+    assert panned.width == 630.0
+}
+
+test "minimap geometry with no visible nodes follows the viewport" {
+    let hidden: Vec<sangue.model.Node> = []
+    hidden.push(sangue.model.Node {
+        id: "h"
+        position: sangue.geo.Point {}
+        width: 10.0
+        height: 10.0
+        hidden: true
+    })
+    let g = minimap_geometry(hidden, sangue.geo.Viewport.identity(), 400.0, 300.0, MinimapOptions { width: 200.0, height: 150.0, offset_scale: 0.0 })
+    assert g.bounding_rect.x == 0.0
+    assert g.bounding_rect.width == 400.0
+    assert g.x == 0.0
+    assert g.width == 400.0
+}
+
+test "minimap mask path" {
+    let ns = nodes()
+    let g = minimap_geometry(ns, sangue.geo.Viewport.identity(), 400.0, 300.0, MinimapOptions.default())
+    assert minimap_mask_path(g) == "M-20.0,-20.0h440.0v340.0h-440.0z M0.0,0.0h400.0v300.0h-400.0z"
+}
+
+test "minimap node rects skip hidden nodes" {
+    let ns = nodes()
+    ns[0].hidden = true
+    let rects = minimap_node_rects(ns)
+    assert rects.len() == 1
+    assert rects[0].x == 200.0
+    assert rects[0].y == 100.0
+    assert rects[0].width == 50.0
+    assert rects[0].height == 50.0
+}
+
+test "flow and minimap coordinates round trip" {
+    let ns = nodes()
+    let g = minimap_geometry(ns, sangue.geo.Viewport.identity(), 400.0, 300.0, MinimapOptions.default())
+    let p = flow_to_minimap(sangue.geo.Point { x: 100.0, y: 50.0 }, g, 200.0, 150.0)
+    assert approx(p.x, 110.0 / 420.0 * 200.0)
+    assert approx(p.y, 60.0 / 320.0 * 150.0)
+    let back = minimap_to_flow(p, g, 200.0, 150.0)
+    assert approx(back.x, 100.0)
+    assert approx(back.y, 50.0)
+}
+
+test "minimap zoom and pan" {
+    let zoom = minimap_zoom(1.0, -100.0, 0u8, false, false, 1.0)
+    assert approx(zoom, (2.0f64).pow(0.2))
+    let ctrl_zoom = minimap_zoom(1.0, -100.0, 0u8, true, true, 1.0)
+    assert approx(ctrl_zoom, (2.0f64).pow(2.0))
+
+    let translate = sangue.geo.Extent {
+        min: sangue.geo.Point { x: 0.0, y: 0.0 }
+        max: sangue.geo.Point { x: 1000.0, y: 1000.0 }
+    }
+    let vp = sangue.geo.Viewport { x: -100.0, y: 0.0, zoom: 1.0 }
+    let panned = minimap_pan(vp, sangue.geo.Point { x: 10.0, y: 0.0 }, 2.0, false, 400.0, 300.0, translate, 0.5, 2.0)
+    assert panned.x == -120.0
+    let inverse = minimap_pan(vp, sangue.geo.Point { x: 10.0, y: 0.0 }, 2.0, true, 400.0, 300.0, translate, 0.5, 2.0)
+    assert inverse.x == -80.0
+}

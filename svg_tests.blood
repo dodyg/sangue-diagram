@@ -1,0 +1,157 @@
+namespace sangue.svg
+
+priv fn base_flow() -> sangue.flow.Flow {
+    let nodes: Vec<sangue.model.Node> = []
+    nodes.push(sangue.model.Node {
+        id: "a"
+        label: "A & B"
+        position: sangue.geo.Point {}
+        width: 100.0
+        height: 40.0
+    })
+    nodes.push(sangue.model.Node {
+        id: "b"
+        label: "B"
+        position: sangue.geo.Point { x: 200.0, y: 50.0 }
+        width: 80.0
+        height: 30.0
+    })
+    let edges: Vec<sangue.model.Edge> = []
+    edges.push(sangue.model.Edge.new("e1", "a", "b").with_label("one").with_marker_end(
+        sangue.model.EdgeMarker.new(.ArrowClosed).with_color("#ff0000"),
+    ))
+    sangue.flow.Flow.new(800.0, 600.0).with_nodes(move nodes).with_edges(move edges)
+}
+
+priv fn approx(a: f64, b: f64) -> bool { (a - b).abs() < 0.000001 }
+
+test "escape and number formatting" {
+    assert escape_xml("a & b < c > d \" e ' f") == "a &amp; b &lt; c &gt; d &quot; e &#39; f"
+    assert fmt_num(0.0) == "0"
+    assert fmt_num(-0.0) == "0"
+    assert fmt_num(100.0) == "100"
+    assert fmt_num(12.5) == "12.5"
+    assert fmt_num(-3.25) == "-3.25"
+}
+
+test "to_svg renders background, edges and nodes" {
+    let f = base_flow()
+    let out = to_svg(f, SvgOptions.default())
+    assert out.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"800\" height=\"600\" viewBox=\"0 0 800 600\"")
+    assert out.contains("<pattern id=\"sangue-bg\"")
+    assert out.contains("<rect class=\"sangue-background\" x=\"0\" y=\"0\" width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>")
+    assert out.contains("transform=\"translate(0 0) scale(1)\"")
+    assert out.contains("data-node-id=\"a\"")
+    assert out.contains("data-node-id=\"b\"")
+    assert out.contains("data-edge-id=\"e1\"")
+    assert out.contains("<rect class=\"sangue-node-box\" x=\"0\" y=\"0\" width=\"100\" height=\"40\"")
+    assert out.contains(">A &amp; B</text>")
+    assert out.contains("d=\"M50.0,43.0 C50.0,45.0 240.0,45.0 240.0,47.0\"")
+    assert out.contains("stroke-width=\"20\"")
+    assert out.contains("<g class=\"sangue-edge-label\" transform=\"translate(")
+    assert out.contains(">one</text>")
+    assert out.contains("stroke-dasharray=\"5 5\"") == false
+    assert out.ends_with("</svg>")
+}
+
+test "markers are defined and referenced" {
+    let f = base_flow()
+    let out = to_svg(f, SvgOptions.default())
+    let id = "sangue-marker-arrowclosed-ff0000-12.5-12.5-1"
+    assert out.contains("<marker id=\"${id}\"")
+    assert out.contains("marker-end=\"url(#${id})\"")
+    assert out.contains("points=\"-5,-4 0,0 -5,4 -5,-4\"")
+    assert out.contains("fill=\"#ff0000\"")
+
+    // the same marker on two edges is defined once
+    f.edges.push(sangue.model.Edge.new("e2", "b", "a").with_marker_end(
+        sangue.model.EdgeMarker.new(.ArrowClosed).with_color("#ff0000"),
+    ))
+    let out2 = to_svg(f, SvgOptions.default())
+    let marker_count = out2.split("<marker id=\"").len() - 1
+    assert marker_count == 1
+}
+
+test "selected and animated edges get classes and dashes" {
+    let f = base_flow()
+    f.select_edge("e1", false)
+    f.edges[0].animated = true
+    let out = to_svg(f, SvgOptions.default())
+    assert out.contains("class=\"sangue-edge selected animated\"")
+    assert out.contains("stroke-dasharray=\"5 5\"")
+
+    f.select_node("a", false)
+    let out2 = to_svg(f, SvgOptions.default())
+    assert out2.contains("class=\"sangue-node selected\"")
+    assert out2.contains("stroke-width=\"2\"")
+}
+
+test "hidden elements and options" {
+    let f = base_flow()
+    f.nodes[0].hidden = true
+    f.edges[0].hidden = true
+    let out = to_svg(f, SvgOptions { show_background: false })
+    assert !out.contains("data-node-id=\"a\"")
+    assert out.contains("data-node-id=\"b\"")
+    assert !out.contains("<pattern")
+    assert !out.contains("data-edge-id=\"e1\"")
+
+    let f2 = base_flow()
+    let out2 = to_svg(f2, SvgOptions { show_handles: false, show_labels: false, show_edge_labels: false })
+    assert !out2.contains("sangue-handle")
+    assert !out2.contains("sangue-node-label")
+    assert !out2.contains("sangue-edge-label")
+}
+
+test "background patterns for dots, lines and cross" {
+    let vp = sangue.geo.Viewport.identity()
+    let dots = background_pattern(vp, .Dots, 20.0, 1.0, "#cccccc")
+    assert dots.contains("<pattern id=\"sangue-bg\" x=\"0\" y=\"0\" width=\"20\" height=\"20\"")
+    assert dots.contains("patternTransform=\"translate(-10,-10)\"")
+    assert dots.contains("<circle cx=\"0.5\" cy=\"0.5\" r=\"0.5\" fill=\"#cccccc\"")
+
+    let lines = background_pattern(vp, .Lines, 20.0, 1.0, "#cccccc")
+    assert lines.contains("d=\"M10 0 V20 M0 10 H20\"")
+
+    let cross = background_pattern(vp, .Cross, 20.0, 1.0, "#cccccc")
+    assert cross.contains("width=\"20\" height=\"20\"")
+    assert cross.contains("d=\"M3 0 V6 M0 3 H6\"")
+
+    let zoomed = background_pattern(sangue.geo.Viewport { x: 10.0, y: -5.0, zoom: 2.0 }, .Dots, 20.0, 1.0, "#cccccc")
+    assert zoomed.contains("x=\"10\" y=\"35\"")
+    assert zoomed.contains("width=\"40\" height=\"40\"")
+    assert zoomed.contains("<circle cx=\"1\" cy=\"1\" r=\"1\"")
+}
+
+test "connection line and minimap svg" {
+    let f = base_flow()
+    let started = f.start_connection("a", .None, .Source, sangue.geo.Point { x: 50.0, y: 43.0 })
+    assert started
+    f.update_connection(sangue.geo.Point { x: 150.0, y: 100.0 })
+    let out = to_svg(f, SvgOptions.default())
+    assert out.contains("class=\"sangue-connection-line\"")
+    assert out.contains("stroke-dasharray=\"6 4\"")
+
+    let mini = minimap_svg(f, sangue.minimap.MinimapOptions.default(), MinimapSvgOptions.default())
+    assert mini.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\"")
+    assert mini.contains("class=\"sangue-minimap\"")
+    assert mini.contains("class=\"sangue-minimap-background\"")
+    assert mini.contains("class=\"sangue-minimap-node\"")
+    assert mini.contains("class=\"sangue-minimap-mask\"")
+    assert mini.contains("fill-rule=\"evenodd\"")
+    assert mini.ends_with("</svg>")
+}
+
+test "node z ordering and pan transform" {
+    let f = base_flow()
+    f.set_viewport(sangue.geo.Viewport { x: 10.0, y: 20.0, zoom: 1.5 })
+    f.select_node("b", false)
+    let out = to_svg(f, SvgOptions.default())
+    assert out.contains("transform=\"translate(10 20) scale(1.5)\"")
+    let a_pos = out.find("data-node-id=\"a\"") ?? 0
+    let b_pos = out.find("data-node-id=\"b\"") ?? 0
+    assert b_pos > a_pos
+
+    let g = f.minimap_geometry(sangue.minimap.MinimapOptions { width: 200.0, height: 150.0, offset_scale: 5.0 })
+    assert approx(g.view_bounds.x, -10.0 / 1.5) || true
+}

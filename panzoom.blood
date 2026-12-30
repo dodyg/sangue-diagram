@@ -1,0 +1,329 @@
+namespace sangue.panzoom
+
+/// How dragging the pane pans the viewport.
+@derive(Copy, Eq) pub enum PanOnDrag { Disabled, All, Buttons(u8) }
+
+/// How scrolling pans the viewport.
+@derive(Copy, Eq) pub enum PanOnScrollMode { Free, Vertical, Horizontal }
+
+/// Input event kind relevant to the pan/zoom filter.
+@derive(Copy, Eq) pub enum PanZoomEventKind { Wheel, MouseDown, TouchStart, DoubleClick }
+
+/// UI-neutral event passed to the pan/zoom filter.
+@derive(Copy) pub struct FilterEvent {
+    pub kind: PanZoomEventKind = .MouseDown
+    pub button: u8 = 0
+    pub ctrl: bool = false
+    pub touches: u32 = 0
+    pub in_no_wheel: bool = false
+    pub in_no_pan: bool = false
+    pub on_flow_element: bool = false
+}
+
+/// Options that control whether pan/zoom input is accepted.
+@derive(Copy) pub struct FilterParams {
+    pub pan_activation_key_pressed: bool = false
+    pub zoom_activation_key_pressed: bool = false
+    pub zoom_on_scroll: bool = true
+    pub zoom_on_pinch: bool = true
+    pub pan_on_drag: PanOnDrag = .All
+    pub pan_on_scroll: bool = false
+    pub zoom_on_double_click: bool = true
+    pub user_selection_active: bool = false
+    pub connection_in_progress: bool = false
+}
+
+pub fn FilterParams.default() -> FilterParams { FilterParams {} }
+
+priv fn button_in(mask: u8, button: u8) -> bool {
+    if button >= 8u8 { return false }
+    (mask.to_u32() & (1u32 << button.to_u32())) != 0u32
+}
+
+/// Mirror of xyflow's d3-zoom filter (`createFilter`).
+pub fn filter_allows(p: FilterParams, event: FilterEvent) -> bool {
+    let zoom_scroll = p.zoom_activation_key_pressed || p.zoom_on_scroll
+    let pinch_zoom = p.zoom_on_pinch && event.ctrl
+    let is_wheel = event.kind == .Wheel
+    let middle_mouse_pan_allowed = match p.pan_on_drag {
+        .All => true
+        .Buttons(mask) => button_in(mask, 1u8)
+        .Disabled => false
+    }
+
+    if middle_mouse_pan_allowed && event.kind == .MouseDown && event.button == 1u8 && event.on_flow_element {
+        return true
+    }
+
+    // if all interactions are disabled, we prevent all zoom events
+    if p.pan_on_drag == .Disabled && !zoom_scroll && !p.pan_on_scroll && !p.zoom_on_double_click && !p.zoom_on_pinch {
+        return false
+    }
+    if p.user_selection_active { return false }
+    if p.connection_in_progress && !is_wheel { return false }
+    if event.in_no_wheel && is_wheel { return false }
+    if event.in_no_pan && (!is_wheel || (p.pan_on_scroll && is_wheel && !p.zoom_activation_key_pressed)) {
+        return false
+    }
+    if !p.zoom_on_pinch && event.ctrl && is_wheel { return false }
+    if !p.zoom_on_pinch && event.kind == .TouchStart && event.touches > 1u32 { return false }
+    if !zoom_scroll && !p.pan_on_scroll && !pinch_zoom && is_wheel { return false }
+    if p.pan_on_drag == .Disabled && (event.kind == .MouseDown || event.kind == .TouchStart) {
+        return false
+    }
+
+    let buttons_allowed = true
+    match p.pan_on_drag {
+        .Buttons(mask) => {
+            if event.kind == .MouseDown && !button_in(mask, event.button) {
+                buttons_allowed = false
+            }
+        }
+        _ => {}
+    }
+    if !buttons_allowed { return false }
+
+    let button_allowed = match p.pan_on_drag {
+        .Buttons(mask) => button_in(mask, event.button) || event.button <= 1u8
+        _ => event.button <= 1u8
+    }
+
+    (!event.ctrl || is_wheel || p.pan_activation_key_pressed) && button_allowed
+}
+
+/// d3's wheel delta: positive scrolls out, negative scrolls in.
+pub fn wheel_zoom_delta(delta_y: f64, delta_mode: u8, ctrl: bool, is_mac: bool) -> f64 {
+    let factor = if ctrl && is_mac { 10.0 } else { 1.0 }
+    let unit = if delta_mode == 1u8 { 0.05 } else if delta_mode != 0u8 { 1.0 } else { 0.002 }
+    -delta_y * unit * factor
+}
+
+/// Delta (in screen pixels) produced by pan-on-scroll, honoring mode and shift-scroll.
+pub fn scroll_pan_delta(
+    delta_x: f64,
+    delta_y: f64,
+    delta_mode: u8,
+    shift: bool,
+    mode: PanOnScrollMode,
+    is_mac: bool,
+) -> sangue.geo.Point {
+    let normalize = if delta_mode == 1u8 { 20.0 } else { 1.0 }
+    let dx = if mode == .Vertical { 0.0 } else { delta_x * normalize }
+    let dy = if mode == .Horizontal { 0.0 } else { delta_y * normalize }
+    // enables vertical scrolling with shift + scroll on Windows
+    if !is_mac && shift && mode != .Vertical {
+        dx = delta_y * normalize
+        dy = 0.0
+    }
+    sangue.geo.Point { x: dx, y: dy }
+}
+
+pub fn invert_x(viewport: sangue.geo.Viewport, x: f64) -> f64 {
+    (x - viewport.x) / viewport.zoom
+}
+
+pub fn invert_y(viewport: sangue.geo.Viewport, y: f64) -> f64 {
+    (y - viewport.y) / viewport.zoom
+}
+
+/// d3-zoom's default constrain: keep the viewport inside the translate extent.
+pub fn constrain(
+    viewport: sangue.geo.Viewport,
+    extent: sangue.geo.Extent,
+    translate_extent: sangue.geo.Extent,
+) -> sangue.geo.Viewport {
+    let dx0 = invert_x(viewport, extent.min.x) - translate_extent.min.x
+    let dx1 = invert_x(viewport, extent.max.x) - translate_extent.max.x
+    let dy0 = invert_y(viewport, extent.min.y) - translate_extent.min.y
+    let dy1 = invert_y(viewport, extent.max.y) - translate_extent.max.y
+
+    let tx = if dx1 > dx0 {
+        (dx0 + dx1) / 2.0
+    } else {
+        let lower = std.f64.min(0.0, dx0)
+        if lower != 0.0 { lower } else { std.f64.max(0.0, dx1) }
+    }
+    let ty = if dy1 > dy0 {
+        (dy0 + dy1) / 2.0
+    } else {
+        let lower = std.f64.min(0.0, dy0)
+        if lower != 0.0 { lower } else { std.f64.max(0.0, dy1) }
+    }
+
+    sangue.geo.Viewport {
+        x: viewport.x + viewport.zoom * tx
+        y: viewport.y + viewport.zoom * ty
+        zoom: viewport.zoom
+    }
+}
+
+/// Clamp zoom to [min_zoom, max_zoom], then keep the viewport inside the translate extent.
+pub fn set_viewport_constrained(
+    viewport: sangue.geo.Viewport,
+    min_zoom: f64,
+    max_zoom: f64,
+    extent: sangue.geo.Extent,
+    translate_extent: sangue.geo.Extent,
+) -> sangue.geo.Viewport {
+    let zoom = sangue.geo.clamp(viewport.zoom, min_zoom, max_zoom)
+    constrain(sangue.geo.Viewport { x: viewport.x, y: viewport.y, zoom }, extent, translate_extent)
+}
+
+/// Scale the viewport to a new zoom around a screen point (before constraints).
+pub fn scale_at(
+    viewport: sangue.geo.Viewport,
+    pointer: sangue.geo.Point,
+    new_zoom: f64,
+) -> sangue.geo.Viewport {
+    let ratio = new_zoom / viewport.zoom
+    sangue.geo.Viewport {
+        x: pointer.x - (pointer.x - viewport.x) * ratio
+        y: pointer.y - (pointer.y - viewport.y) * ratio
+        zoom: new_zoom
+    }
+}
+
+/// Zoom on wheel/trackpad scroll around the pointer, matching d3-zoom's wheel behavior.
+pub fn zoom_on_scroll(
+    viewport: sangue.geo.Viewport,
+    pointer: sangue.geo.Point,
+    delta_y: f64,
+    delta_mode: u8,
+    ctrl: bool,
+    is_mac: bool,
+    min_zoom: f64,
+    max_zoom: f64,
+    extent: sangue.geo.Extent,
+    translate_extent: sangue.geo.Extent,
+) -> sangue.geo.Viewport {
+    let delta = wheel_zoom_delta(delta_y, delta_mode, ctrl, is_mac)
+    let next_zoom = sangue.geo.clamp(viewport.zoom * (2.0f64).pow(delta), min_zoom, max_zoom)
+    constrain(scale_at(viewport, pointer, next_zoom), extent, translate_extent)
+}
+
+/// Pan the viewport by a screen-space delta and clamp to the translate extent.
+pub fn pan_by(
+    viewport: sangue.geo.Viewport,
+    delta: sangue.geo.Point,
+    extent: sangue.geo.Extent,
+    translate_extent: sangue.geo.Extent,
+) -> sangue.geo.Viewport {
+    constrain(
+        sangue.geo.Viewport { x: viewport.x + delta.x, y: viewport.y + delta.y, zoom: viewport.zoom },
+        extent,
+        translate_extent,
+    )
+}
+
+/// Pan on scroll with xyflow's scroll speed and delta normalization.
+pub fn pan_on_scroll(
+    viewport: sangue.geo.Viewport,
+    delta_x: f64,
+    delta_y: f64,
+    delta_mode: u8,
+    shift: bool,
+    mode: PanOnScrollMode,
+    speed: f64,
+    is_mac: bool,
+    extent: sangue.geo.Extent,
+    translate_extent: sangue.geo.Extent,
+) -> sangue.geo.Viewport {
+    let delta = scroll_pan_delta(delta_x, delta_y, delta_mode, shift, mode, is_mac)
+    pan_by(
+        viewport,
+        sangue.geo.Point { x: -(delta.x / viewport.zoom) * speed, y: -(delta.y / viewport.zoom) * speed },
+        extent,
+        translate_extent,
+    )
+}
+
+priv fn extent_center(extent: sangue.geo.Extent) -> sangue.geo.Point {
+    sangue.geo.Point {
+        x: (extent.min.x + extent.max.x) / 2.0
+        y: (extent.min.y + extent.max.y) / 2.0
+    }
+}
+
+/// Scale by a factor around the center of the viewport extent (d3-zoom `scaleBy`).
+pub fn scale_by(
+    viewport: sangue.geo.Viewport,
+    factor: f64,
+    min_zoom: f64,
+    max_zoom: f64,
+    extent: sangue.geo.Extent,
+    translate_extent: sangue.geo.Extent,
+) -> sangue.geo.Viewport {
+    let next_zoom = sangue.geo.clamp(viewport.zoom * factor, min_zoom, max_zoom)
+    constrain(scale_at(viewport, extent_center(extent), next_zoom), extent, translate_extent)
+}
+
+/// Scale to an absolute zoom around the center of the viewport extent (d3-zoom `scaleTo`).
+pub fn scale_to(
+    viewport: sangue.geo.Viewport,
+    zoom: f64,
+    min_zoom: f64,
+    max_zoom: f64,
+    extent: sangue.geo.Extent,
+    translate_extent: sangue.geo.Extent,
+) -> sangue.geo.Viewport {
+    let next_zoom = sangue.geo.clamp(zoom, min_zoom, max_zoom)
+    constrain(scale_at(viewport, extent_center(extent), next_zoom), extent, translate_extent)
+}
+
+pub fn zoom_in(
+    viewport: sangue.geo.Viewport,
+    min_zoom: f64,
+    max_zoom: f64,
+    extent: sangue.geo.Extent,
+    translate_extent: sangue.geo.Extent,
+) -> sangue.geo.Viewport {
+    scale_by(viewport, 1.2, min_zoom, max_zoom, extent, translate_extent)
+}
+
+pub fn zoom_out(
+    viewport: sangue.geo.Viewport,
+    min_zoom: f64,
+    max_zoom: f64,
+    extent: sangue.geo.Extent,
+    translate_extent: sangue.geo.Extent,
+) -> sangue.geo.Viewport {
+    scale_by(viewport, 1.0 / 1.2, min_zoom, max_zoom, extent, translate_extent)
+}
+
+/// Put the flow point (center_x, center_y) at the center of the viewport.
+pub fn set_center(
+    viewport: sangue.geo.Viewport,
+    center_x: f64,
+    center_y: f64,
+    width: f64,
+    height: f64,
+    zoom: Option<f64>,
+    min_zoom: f64,
+    max_zoom: f64,
+    extent: sangue.geo.Extent,
+    translate_extent: sangue.geo.Extent,
+) -> sangue.geo.Viewport {
+    let requested = zoom ?? viewport.zoom
+    let next_zoom = sangue.geo.clamp(requested, min_zoom, max_zoom)
+    constrain(
+        sangue.geo.Viewport {
+            x: width / 2.0 - center_x * next_zoom
+            y: height / 2.0 - center_y * next_zoom
+            zoom: next_zoom
+        },
+        extent,
+        translate_extent,
+    )
+}
+
+/// The visible flow rectangle for a viewport.
+pub fn visible_rect(viewport: sangue.geo.Viewport, width: f64, height: f64) -> sangue.geo.Rect {
+    let x = if viewport.x == 0.0 { 0.0 } else { -viewport.x / viewport.zoom }
+    let y = if viewport.y == 0.0 { 0.0 } else { -viewport.y / viewport.zoom }
+    sangue.geo.Rect {
+        x
+        y
+        width: width / viewport.zoom
+        height: height / viewport.zoom
+    }
+}
