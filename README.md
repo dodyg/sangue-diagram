@@ -104,7 +104,7 @@ blood lint
 blood build sangue_flow_ui.main -o flow-ui.exe   # native interactive UI demo
 ```
 
-The workspace has two members: the `sangue` library at the root and `examples/flow_ui`. The compiler is pinned to Blood `0.0.28` in [workspace.blood](workspace.blood), and dependencies for the UI demo are pinned in [package.lock](package.lock) to the Blood v0.0.28 release (the `ui`, `ui.tokens`, `gpu`, `color`, `motion`, `abi` and ui-internal packages).
+The workspace has two members: the `sangue` library at the root and `examples/flow_ui`. The compiler is pinned to Blood `0.0.30` in [workspace.blood](workspace.blood), and dependencies for the UI demo are pinned in [package.lock](package.lock) to the Blood v0.0.30 release (the `ui`, `ui.tokens`, `gpu`, `color`, `motion`, `abi` and ui-internal packages).
 
 ## Differences from xyflow
 
